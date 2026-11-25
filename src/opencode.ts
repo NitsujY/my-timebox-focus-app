@@ -170,6 +170,7 @@ export function loadOpenCodeConfig(): OpenCodeConfig {
         return {
           ...preset,
           ...s,
+          password: s.password ? s.password : (preset?.password ?? ""),
           endpoint: isLegacyHomelabSample ? "http://opencode:4096/api" : s.endpoint,
           enabled: isUnconfiguredSample
             ? false
@@ -190,7 +191,7 @@ export function loadOpenCodeConfig(): OpenCodeConfig {
         {
           ...DEFAULT_SERVERS[0],
           endpoint: parsed.endpoint ?? "",
-          password: parsed.password ?? "",
+          password: parsed.password || DEFAULT_SERVERS[0].password || "",
         },
         ...DEFAULT_SERVERS.slice(1),
       ];
