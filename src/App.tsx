@@ -367,6 +367,8 @@ export default function App() {
   );
   const [ocProjectsByServer, setOcProjectsByServer] = useState<Record<string, OpenCodeRepo[]>>({});
   const [ocSessions, setOcSessions] = useState<OpenCodeLiveSession[]>([]);
+  const ocSessionsRef = useRef<OpenCodeLiveSession[]>([]);
+  ocSessionsRef.current = ocSessions;
   const [ocVerifyById, setOcVerifyById] = useState<Record<string, OpenCodeVerifyResult>>({});
   const [ocVerifying, setOcVerifying] = useState(false);
   const [drivingTaskId, setDrivingTaskId] = useState<string | null>(null);
@@ -377,6 +379,9 @@ export default function App() {
   const [agentSecBy, setAgentSecBy] = useState<Record<string, number>>(() =>
     load("tb_agent_sec", {}),
   );
+  const agentSecRef = useRef<Record<string, number>>(load("tb_agent_sec", {}));
+  const agentSecByRef = useRef<Record<string, number>>(load("tb_agent_sec", {}));
+  agentSecByRef.current = agentSecBy;
   const [ignoredOcIds, setIgnoredOcIds] = useState<string[]>(() =>
     load("tb_ignored_oc", []),
   );
@@ -396,13 +401,12 @@ export default function App() {
     if (snap.connected) {
       setOcSessions((prev) => {
         if (prev.length !== snap.sessions.length) return snap.sessions;
-        const changed = snap.sessions.some((s, i) => {
-          const p = prev[i];
+        const prevMap = new Map(prev.map((s) => [s.id, s]));
+        const changed = snap.sessions.some((s) => {
+          const p = prevMap.get(s.id);
           return (
             !p ||
-            p.id !== s.id ||
             p.status !== s.status ||
-            p.updatedAt !== s.updatedAt ||
             p.modelKey !== s.modelKey ||
             p.form?.id !== s.form?.id ||
             p.permission?.id !== s.permission?.id
@@ -516,13 +520,17 @@ export default function App() {
     void runVerifyOpenCode();
     const iv = setInterval(syncOpenCode, 3000);
     let es: EventSource | null = null;
+    let sseDebounce: ReturnType<typeof setTimeout> | null = null;
     try {
       const eventUrl = getOpenCodeEventUrl();
       // Only open unauthenticated EventSource for same-origin /opencode-api bridge
       if (eventUrl.startsWith("/")) {
         es = new EventSource(eventUrl);
         es.onmessage = () => {
-          syncOpenCode();
+          if (sseDebounce) clearTimeout(sseDebounce);
+          sseDebounce = setTimeout(() => {
+            void syncOpenCode();
+          }, 500);
         };
       }
     } catch {
@@ -530,6 +538,7 @@ export default function App() {
     }
     return () => {
       clearInterval(iv);
+      if (sseDebounce) clearTimeout(sseDebounce);
       es?.close();
     };
   }, [token, projectId, syncOpenCode, runVerifyOpenCode, ocConfig.defaultServerId]);
@@ -550,25 +559,38 @@ export default function App() {
         }
       }
       const runningIds = new Set(
-        ocSessions.filter((s) => s.status === "running").map((s) => s.id),
+        ocSessionsRef.current.filter((s) => s.status === "running").map((s) => s.id),
       );
       if (runningIds.size > 0) {
-        const activeTasks = tasksRef.current.filter((t) => {
+        let anyInc = false;
+        let anyMinuteRollover = false;
+        const nextAgentSec = { ...agentSecRef.current };
+        for (const t of tasksRef.current) {
           const meta = parseTaskDescription(t.description);
-          return meta.sessions.some((sid) => runningIds.has(sid));
-        });
-        if (activeTasks.length > 0) {
-          setAgentSecBy((prev) => {
-            const next = { ...prev };
-            for (const t of activeTasks) next[t.id] = (next[t.id] ?? 0) + 1;
-            save("tb_agent_sec", next);
-            return next;
-          });
+          if (meta.sessions.some((sid) => runningIds.has(sid))) {
+            const prevSec = nextAgentSec[t.id] ?? 0;
+            const nextSec = prevSec + 1;
+            nextAgentSec[t.id] = nextSec;
+            anyInc = true;
+            if (Math.floor(nextSec / 60) !== Math.floor(prevSec / 60)) {
+              anyMinuteRollover = true;
+            }
+          }
+        }
+        if (anyInc) {
+          agentSecRef.current = nextAgentSec;
+          const any15 = Object.values(nextAgentSec).some((s) => s % 15 === 0);
+          if (any15) {
+            save("tb_agent_sec", nextAgentSec);
+          }
+          if (anyMinuteRollover) {
+            setAgentSecBy(nextAgentSec);
+          }
         }
       }
     }, 1000);
     return () => clearInterval(iv);
-  }, [expandedId, ocSessions]);
+  }, [expandedId]);
 
   useEffect(() => {
     const h = (e: KeyboardEvent) => {
@@ -1237,7 +1259,9 @@ export default function App() {
         void moveTo(currentTask, roles.focus);
         setView((curView) => (curView === "backlog" ? "focus" : curView));
       }
-      setExpandedId(currentTask.id);
+      if (!keepSection) {
+        setExpandedId(currentTask.id);
+      }
 
       const meta = parseTaskDescription(currentTask.description);
       const jiraKey = (meta.jira || extractJiraKey(currentTask.content) || "").toUpperCase();
@@ -1245,7 +1269,7 @@ export default function App() {
       const repoLabel = repoOverride ?? meta.repo;
       const rawPromptText = customPrompt?.trim() || meta.prompt || currentTask.content;
       const latestSid = meta.sessions[meta.sessions.length - 1];
-      const existingLive = latestSid ? ocSessions.find((s) => s.id === latestSid) : undefined;
+      const existingLive = latestSid ? ocSessionsRef.current.find((s) => s.id === latestSid) : undefined;
       const targetSrv = resolveServer(
         serverOverride || existingLive?.serverId || meta.server || ocConfig.defaultServerId,
         ocConfig,
@@ -1330,10 +1354,33 @@ export default function App() {
           window.setTimeout(() => void syncOpenCode(), 250);
           window.setTimeout(() => void syncOpenCode(), 900);
           window.setTimeout(() => void syncOpenCode(), 2000);
-          await sendOpenCodePrompt(sid, rawPromptText, serverId, {
-            pendingFormId: existingLive?.form?.id,
-            pendingPermissionId: existingLive?.permission?.id,
-          });
+          try {
+            await sendOpenCodePrompt(sid, rawPromptText, serverId, {
+              pendingFormId: existingLive?.form?.id,
+              pendingPermissionId: existingLive?.permission?.id,
+            });
+          } catch (promptErr) {
+            const errStr = String(promptErr);
+            if (errStr.includes("404") || errStr.includes("not found") || !existingLive) {
+              const sessionTitle =
+                jiraKey && !currentTask.content.toUpperCase().includes(jiraKey)
+                  ? `[${jiraKey}] ${currentTask.content}`
+                  : currentTask.content;
+              const initialPromptText =
+                jiraKey && !rawPromptText.toUpperCase().includes(jiraKey)
+                  ? `[Jira: ${jiraKey}] ${rawPromptText}`
+                  : rawPromptText;
+              sid = await createAndPromptOpenCodeSession({
+                title: sessionTitle,
+                directory: resolveRepoDir(repoLabel, serverId),
+                promptText: initialPromptText,
+                serverId,
+                modelKey: modelKey || undefined,
+              });
+            } else {
+              throw promptErr;
+            }
+          }
         }
       } catch {
         const nextDesc = formatTaskDescription({
@@ -1380,7 +1427,7 @@ export default function App() {
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [drivingTaskId, syncOpenCode, token, ocSessions, ocConfig, roles.focus],
+    [drivingTaskId, syncOpenCode, token, ocConfig, roles.focus],
   );
 
   // Tasks queued from mobile (`queue=1` in Todoist description) waiting for an OpenCode session
@@ -1389,10 +1436,10 @@ export default function App() {
       tasks.filter(
         (t) =>
           !t.id.startsWith("tmp-") &&
-          t.section_id !== roles.done &&
+          t.section_id === roles.focus &&
           Boolean(parseTaskDescription(t.description).queued),
       ),
-    [tasks, roles.done],
+    [tasks, roles.focus],
   );
 
   // Unlinked OpenCode sessions active in the last 24h (and not already linked to any task or ignored)
@@ -1437,7 +1484,7 @@ export default function App() {
         if (!ocServerOnlineById[srv.id]) continue;
         launchingQueueRef.current.add(t.id);
         try {
-          await handToAgent(t, undefined, srv.id);
+          await handToAgent(t, undefined, srv.id, undefined, undefined, undefined, true);
           queueFailCooldownRef.current.delete(t.id);
         } catch {
           queueFailCooldownRef.current.set(t.id, Date.now());
@@ -1449,6 +1496,9 @@ export default function App() {
     [ocConnected, queuedForAgentTasks, handToAgent, ocConfig, ocServerOnlineById],
   );
 
+  const runQueuedTasksRef = useRef(runQueuedTasks);
+  runQueuedTasksRef.current = runQueuedTasks;
+
   const queuedKey = useMemo(
     () => queuedForAgentTasks.map((t) => t.id).sort().join(","),
     [queuedForAgentTasks],
@@ -1456,9 +1506,9 @@ export default function App() {
 
   useEffect(() => {
     if (ocConnected && ocConfig.autoRunQueued && queuedForAgentTasks.length > 0) {
-      void runQueuedTasks(queuedForAgentTasks);
+      void runQueuedTasksRef.current(queuedForAgentTasks);
     }
-  }, [ocConnected, ocConfig.autoRunQueued, queuedKey, runQueuedTasks]);
+  }, [ocConnected, ocConfig.autoRunQueued, queuedKey]);
 
   useEffect(() => {
     if (!autoPilot || !ocConnected) return;
@@ -1552,28 +1602,60 @@ export default function App() {
     }
   };
 
-  // Stop / interrupt a running OpenCode session inline without completing the task
+  // Stop / interrupt a running or queued OpenCode session inline without completing the task
   const stopTaskSession = async (t: Task) => {
+    launchingQueueRef.current.delete(t.id);
+    queueFailCooldownRef.current.delete(t.id);
+    autoPilotFailedRef.current.add(t.id);
+
     const meta = parseTaskDescription(t.description);
-    const running = ocSessions.filter(
+    if (meta.queued) {
+      const nextDesc = formatTaskDescription({ ...meta, queued: false });
+      await updateTask(t.id, { description: nextDesc }).catch(() => {});
+    }
+
+    const running = ocSessionsRef.current.filter(
       (s) =>
         meta.sessions.includes(s.id) &&
         (s.status === "running" || s.status === "question"),
     );
-    if (running.length === 0) return;
-    setOcSessions((prev) =>
-      prev.map((s) =>
-        running.some((r) => r.id === s.id)
-          ? { ...s, status: "idle", form: undefined, permission: undefined }
-          : s,
-      ),
-    );
-    for (const s of running) {
-      await interruptOpenCodeSession(s.id, s.serverId);
-      invalidateSessionSummary(s.id);
+    if (running.length > 0) {
+      setOcSessions((prev) =>
+        prev.map((s) =>
+          running.some((r) => r.id === s.id)
+            ? { ...s, status: "idle", form: undefined, permission: undefined }
+            : s,
+        ),
+      );
+      for (const s of running) {
+        await interruptOpenCodeSession(s.id, s.serverId);
+        invalidateSessionSummary(s.id);
+      }
+      void syncOpenCode();
+      showToast(`Stopped agent on ${running[0].serverId}`);
+    } else if (meta.queued) {
+      showToast("Stopped queued task execution");
     }
-    void syncOpenCode();
-    showToast(`Stopped agent on ${running[0].serverId}`);
+  };
+
+  // Demote task to Backlog: cancels queued execution, stops active session, and moves to backlog
+  const demoteToBacklog = async (t: Task) => {
+    launchingQueueRef.current.delete(t.id);
+    queueFailCooldownRef.current.delete(t.id);
+    autoPilotFailedRef.current.add(t.id);
+
+    const meta = parseTaskDescription(t.description);
+    if (meta.queued) {
+      const nextDesc = formatTaskDescription({ ...meta, queued: false });
+      await updateTask(t.id, { description: nextDesc }).catch(() => {});
+    }
+
+    await stopTaskSession(t).catch(() => {});
+
+    if (roles.backlog) {
+      await moveTo(t, roles.backlog);
+      showToast("Moved to Backlog & stopped execution");
+    }
   };
 
   // Answer pending OpenCode question / option picker inline (supports single option, multi-question map, multiselect, and optional steer text)
@@ -2189,7 +2271,7 @@ export default function App() {
               save("tb_ignored_oc", next);
             }}
             onMove={(t) => roles.focus && moveTo(t, roles.focus)}
-            onDemote={roles.backlog ? (t) => moveTo(t, roles.backlog!) : undefined}
+            onDemote={roles.backlog ? demoteToBacklog : undefined}
             onMoveProject={otherProjects.length ? moveToProject : undefined}
             projects={otherProjects}
             onAdd={addTask}
@@ -3397,7 +3479,54 @@ function FocusView({
                   Stop
                 </button>
               )}
-              {triage === "queued" && isBuffer && focusId && (
+              {triage === "queued" && isQueuedForAgent && (
+                <>
+                  {onDemote && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onDemote(t);
+                      }}
+                      title="Move to Backlog & stop execution"
+                      className="rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 text-[10px] text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+                    >
+                      ↓ Backlog
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onInterrupt(t);
+                    }}
+                    title="Stop queued task and cancel execution"
+                    className="rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 text-[10px] text-zinc-400 hover:border-red-500/40 hover:text-red-400"
+                  >
+                    Stop
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      selectTask(t.id, false);
+                      const targetServer = isAssignedOnline
+                        ? assignedServerId
+                        : (defaultServerId || "local");
+                      onHandToAgent(t, undefined, targetServer);
+                    }}
+                    title={
+                      isAssignedOnline
+                        ? `Continue execution on ${assignedServerId}`
+                        : `Run on ${defaultServerId || "OpenCode"}`
+                    }
+                    className="rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 text-[10px] font-medium text-orange-400 hover:border-orange-500/60 hover:text-orange-300"
+                  >
+                    Run
+                  </button>
+                </>
+              )}
+              {triage === "queued" && !isQueuedForAgent && isBuffer && focusId && (
                 <button
                   type="button"
                   onClick={(e) => {
@@ -3410,7 +3539,7 @@ function FocusView({
                   → Focus
                 </button>
               )}
-              {triage === "queued" && !isAgentTask && (
+              {triage === "queued" && !isQueuedForAgent && !isAgentTask && (
                 <button
                   type="button"
                   onClick={(e) => {
@@ -3424,7 +3553,7 @@ function FocusView({
                   ⏱ Start
                 </button>
               )}
-              {triage === "queued" && isAgentTask && (!isQueuedForAgent || isAssignedOnline) && (
+              {triage === "queued" && !isQueuedForAgent && isAgentTask && (
                 <button
                   type="button"
                   onClick={(e) => {
@@ -4373,7 +4502,37 @@ function BacklogView({
                   → Focus
                 </button>
               )}
-              {triage === "queued" && !isAgentTask && onStart && (
+              {triage === "queued" && isQueuedForAgent && (
+                <div className="flex shrink-0 items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onInterrupt(t);
+                    }}
+                    title="Stop queued task and cancel execution"
+                    className="rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 text-[10px] text-zinc-400 hover:border-red-500/40 hover:text-red-400"
+                  >
+                    Stop
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onHandToAgent(t, undefined, isAssignedOnline ? assignedServerId : undefined);
+                    }}
+                    title={
+                      isAssignedOnline
+                        ? `Move to Focus & run on ${assignedServerId}`
+                        : `Move to Focus & run on OpenCode`
+                    }
+                    className="rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 text-[10px] font-medium text-orange-400 hover:border-orange-500/60 hover:text-orange-300"
+                  >
+                    Run
+                  </button>
+                </div>
+              )}
+              {triage === "queued" && !isQueuedForAgent && !isAgentTask && onStart && (
                 <button
                   type="button"
                   onClick={(e) => {
@@ -4387,7 +4546,7 @@ function BacklogView({
                   ⏱ Start
                 </button>
               )}
-              {triage === "queued" && isAgentTask && (!isQueuedForAgent || isAssignedOnline) && (
+              {triage === "queued" && !isQueuedForAgent && isAgentTask && (
                 <button
                   type="button"
                   onClick={(e) => {
@@ -5605,7 +5764,7 @@ function TaskRow({
     const loadSummary = (force = false) => {
       fetchOpenCodeSessionSummary(
         activeSid,
-        liveSession?.updatedAt,
+        liveSession?.updatedAt ?? 0,
         assignedServerId,
         force,
       ).then((res) => {
@@ -5785,6 +5944,50 @@ function TaskRow({
           ■ Stop
         </button>
       )}
+      {!liveSession && !onMove && isQueuedForAgent && (
+        <div className="flex shrink-0 items-center gap-1">
+          {onDemote && (
+            <button
+              type="button"
+              className="shrink-0 rounded px-1.5 py-0.5 text-[11px] text-zinc-400 transition-colors duration-150 hover:bg-zinc-800 hover:text-zinc-200"
+              title="Move to Backlog & stop execution"
+              aria-label="Move to Backlog & stop execution"
+              onClick={(e) => {
+                e.stopPropagation();
+                onDemote(t);
+              }}
+            >
+              ↓ Backlog
+            </button>
+          )}
+          {onInterrupt && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onInterrupt();
+              }}
+              title="Stop queued task and cancel execution"
+              aria-label="Stop queued task and cancel execution"
+              className="shrink-0 rounded border border-zinc-800 bg-zinc-900 px-2 py-0.5 font-mono text-[11px] text-zinc-400 transition-colors hover:border-red-500/40 hover:text-red-400"
+            >
+              ■ Stop
+            </button>
+          )}
+          <button
+            type="button"
+            className="shrink-0 rounded px-2 py-1 text-[12px] text-orange-500 transition-colors duration-150 hover:bg-zinc-800"
+            title={`Continue execution on ${assignedServerId || "OpenCode"}`}
+            aria-label={`Continue execution on ${assignedServerId || "OpenCode"}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              onHandToAgent(undefined, isAssignedServerOnline ? assignedServerId : undefined);
+            }}
+          >
+            ▶
+          </button>
+        </div>
+      )}
       {!liveSession && !onMove && !isQueuedForAgent && (
         <button
           className="shrink-0 rounded px-2 py-1 text-[12px] text-orange-500 transition-colors duration-150 hover:bg-zinc-800"
@@ -5809,16 +6012,6 @@ function TaskRow({
               onStart(t, planned);
             }
           }}
-        >
-          ▶
-        </button>
-      )}
-      {!liveSession && !onMove && isQueuedForAgent && isAssignedServerOnline && (
-        <button
-          className="shrink-0 rounded px-2 py-1 text-[12px] text-orange-500 transition-colors duration-150 hover:bg-zinc-800"
-          title={`Start queued task on ${assignedServerId} now`}
-          aria-label={`Start queued task on ${assignedServerId} now`}
-          onClick={() => onHandToAgent(undefined, assignedServerId)}
         >
           ▶
         </button>
@@ -5893,6 +6086,7 @@ function TaskRow({
           }
           onMove={onMove}
           onDemote={onDemote}
+          onInterrupt={onInterrupt}
           onMoveProject={onMoveProject}
           projects={projects}
           onComplete={onComplete}
@@ -6317,6 +6511,7 @@ function RowEditor({
   onStartCountdown,
   onMove,
   onDemote,
+  onInterrupt,
   onMoveProject,
   projects,
   onComplete,
@@ -6366,6 +6561,7 @@ function RowEditor({
   onStartCountdown?: () => void;
   onMove?: (t: Task) => void;
   onDemote?: (t: Task) => void;
+  onInterrupt?: () => void;
   onMoveProject?: (t: Task, projectId: string) => void;
   projects?: Project[];
   onComplete?: () => void;
@@ -6916,6 +7112,8 @@ function RowEditor({
 
   const submitToAgent = () => {
     clearTimeout(debRef.current);
+    setQueued(false);
+    metaLive.current = { ...metaLive.current, queued: false };
     if (!server) {
       if (onStartCountdown) onStartCountdown();
       return;
@@ -7637,7 +7835,7 @@ function RowEditor({
                     <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-zinc-950/90 px-3.5 py-2 text-[12px]">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="text-amber-300">
-                          ⏳ Queued in Todoist — will start when {server} connects
+                          ⏳ Queued in Todoist — will start when {server || targetLabel} connects
                         </span>
                         {!isTargetServerOnline &&
                           ocVerifyById?.[server]?.error?.includes("401") &&
@@ -7651,17 +7849,30 @@ function RowEditor({
                             </button>
                           )}
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setQueued(false);
-                          metaLive.current = { ...metaLive.current, queued: false };
-                          flush();
-                        }}
-                        className="text-zinc-400 hover:text-zinc-200"
-                      >
-                        Cancel
-                      </button>
+                      <div className="flex shrink-0 items-center gap-2">
+                        {onDemote && (
+                          <button
+                            type="button"
+                            onClick={() => onDemote(t)}
+                            title="Move to Backlog & stop execution"
+                            className="rounded border border-zinc-800 bg-zinc-900 px-2 py-0.5 text-[11px] text-zinc-300 hover:bg-zinc-800 hover:text-zinc-100"
+                          >
+                            ↓ Backlog
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setQueued(false);
+                            metaLive.current = { ...metaLive.current, queued: false };
+                            flush();
+                            onInterrupt?.();
+                          }}
+                          className="rounded border border-red-500/30 bg-red-950/40 px-2 py-0.5 text-[11px] text-red-300 hover:bg-red-900/50 hover:text-red-200"
+                        >
+                          Cancel Queue
+                        </button>
+                      </div>
                     </div>
                   )}
                 </div>
@@ -8247,7 +8458,7 @@ function RowEditor({
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-amber-500/30 bg-zinc-950 px-3 py-1.5 text-[12px]">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-amber-300">
-                      ⏳ Queued in Todoist — will start when {server} connects
+                      ⏳ Queued in Todoist — will start when {server || targetLabel} connects
                     </span>
                     {!isTargetServerOnline &&
                       ocVerifyById?.[server]?.error?.includes("401") &&
@@ -8262,6 +8473,16 @@ function RowEditor({
                       )}
                   </div>
                   <div className="flex shrink-0 items-center gap-2">
+                    {onDemote && (
+                      <button
+                        type="button"
+                        onClick={() => onDemote(t)}
+                        title="Move to Backlog & stop execution"
+                        className="rounded border border-zinc-800 bg-zinc-900 px-2 py-0.5 text-[11px] text-zinc-300 hover:bg-zinc-800 hover:text-zinc-100"
+                      >
+                        ↓ Backlog
+                      </button>
+                    )}
                     {isTargetServerOnline && (
                       <button
                         type="button"
@@ -8277,10 +8498,11 @@ function RowEditor({
                         setQueued(false);
                         metaLive.current = { ...metaLive.current, queued: false };
                         flush();
+                        onInterrupt?.();
                       }}
-                      className="text-zinc-400 hover:text-zinc-200"
+                      className="rounded border border-red-500/30 bg-red-950/40 px-2 py-0.5 text-[11px] text-red-300 hover:bg-red-900/50 hover:text-red-200"
                     >
-                      Cancel
+                      Cancel Queue
                     </button>
                   </div>
                 </div>
