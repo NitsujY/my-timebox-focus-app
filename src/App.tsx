@@ -10,6 +10,7 @@ import {
   deviceUpdate,
 } from "./deviceSerial";
 import {
+  clearTaskDraft,
   createAndPromptOpenCodeSession,
   dirToShortRepo,
   extractJiraKey,
@@ -28,6 +29,7 @@ import {
   KNOWN_REPOS,
   loadCachedJiraIssues,
   loadOpenCodeConfig,
+  loadTaskDraft,
   mergeRepos,
   parseTaskDescription,
   pathToRepoLabel,
@@ -38,6 +40,7 @@ import {
   resolveRepoDir,
   resolveServer,
   saveOpenCodeConfig,
+  saveTaskDraft,
   sendOpenCodePrompt,
   shortModelLabel,
   suggestBacklogTasks,
@@ -48,6 +51,7 @@ import {
   type BacklogSuggestion,
   type JiraAssignedIssue,
   type JiraPullResult,
+  type TaskDraft,
   type OpenCodeConfig,
   type OpenCodeFormRequest,
   type OpenCodeLiveSession,
@@ -1140,6 +1144,7 @@ export default function App() {
   };
 
   const deleteTask = async (t: Task) => {
+    clearTaskDraft(t.id);
     const snapshot = t;
     const prev = tasksRef.current;
     setExpandedId(null);
@@ -1178,6 +1183,7 @@ export default function App() {
   };
 
   const completeTask = async (t: Task) => {
+    clearTaskDraft(t.id);
     if (prefs.completeAction === "done" && roles.done) {
       await moveTo(t, roles.done);
     } else {
@@ -6569,9 +6575,10 @@ function RowEditor({
 }) {
   const initialMeta = useMemo(() => parseTaskDescription(t.description), [t.description]);
   const { triage } = useMemo(() => resolveTaskTriage(t, ocSessions), [t, ocSessions]);
-  const [title, setTitle] = useState(t.content);
-  const [note, setNote] = useState(initialMeta.note);
-  const [prompt, setPrompt] = useState(initialMeta.prompt);
+  const [draft] = useState(() => loadTaskDraft(t.id));
+  const [title, setTitle] = useState(() => draft?.title ?? t.content);
+  const [note, setNote] = useState(() => draft?.note ?? initialMeta.note);
+  const [prompt, setPrompt] = useState(() => draft?.prompt ?? initialMeta.prompt);
   const [repo, setRepo] = useState(initialMeta.repo);
   const [server, setServer] = useState(
     liveSession?.serverId || initialMeta.server || "",
@@ -6587,9 +6594,13 @@ function RowEditor({
   const [confirming, setConfirming] = useState(false);
   const [showMeta, setShowMeta] = useState(false);
   const [configOpen, setConfigOpen] = useState(false);
-  const [notesOpen, setNotesOpen] = useState(false);
-  const [zenNotesOpen, setZenNotesOpen] = useState(false);
-  const [replyText, setReplyText] = useState("");
+  const [notesOpen, setNotesOpen] = useState(
+    () => draft?.notesOpen ?? Boolean(draft?.note?.trim() || initialMeta.note?.trim()),
+  );
+  const [zenNotesOpen, setZenNotesOpen] = useState(
+    () => draft?.notesOpen ?? Boolean(draft?.note?.trim() || initialMeta.note?.trim()),
+  );
+  const [replyText, setReplyText] = useState(() => draft?.replyText ?? "");
   const [draftFormAnswers, setDraftFormAnswers] = useState<Record<string, string | string[]>>({});
   const [pendingSteer, setPendingSteer] = useState<{ text: string; sentAt: number } | null>(null);
 
@@ -6694,6 +6705,22 @@ function RowEditor({
       await onUpdate(t.id, fields);
       setSaveState("saved");
       savedTimer.current = setTimeout(() => setSaveState(""), 1000);
+      const curDraft = loadTaskDraft(t.id);
+      const toClear: Array<keyof TaskDraft> = [];
+      if (fields.content && curDraft?.title === fields.content) {
+        toClear.push("title");
+      }
+      if (fields.description) {
+        if (curDraft?.note && curDraft.note === metaLive.current.note) {
+          toClear.push("note");
+        }
+        if (curDraft?.prompt && curDraft.prompt === metaLive.current.prompt) {
+          toClear.push("prompt");
+        }
+      }
+      if (toClear.length > 0) {
+        clearTaskDraft(t.id, toClear);
+      }
     } catch {
       setSaveState(""); // rollback toast already shown by onUpdate
     }
@@ -7153,6 +7180,7 @@ function RowEditor({
         );
         setDraftFormAnswers({});
         setReplyText("");
+        clearTaskDraft(t.id, ["replyText"]);
         window.setTimeout(() => scrollThreadToBottom(true), 40);
         return;
       }
@@ -7165,6 +7193,7 @@ function RowEditor({
       setPendingSteer({ text: msg, sentAt: Date.now() });
       onHandToAgent(msg, server, explicitModelOverride, repo, note);
       setReplyText("");
+      clearTaskDraft(t.id, ["replyText"]);
       window.setTimeout(() => scrollThreadToBottom(true), 40);
     } else {
       const initialMsg = prompt.trim() || titleLive.current.trim();
@@ -7180,6 +7209,7 @@ function RowEditor({
         repo,
         note,
       );
+      clearTaskDraft(t.id, ["prompt"]);
       window.setTimeout(() => scrollThreadToBottom(true), 40);
     }
   };
@@ -7539,9 +7569,12 @@ function RowEditor({
                 autoFocus
                 value={title}
                 onChange={(e) => {
-                  setTitle(e.target.value);
+                  const val = e.target.value;
+                  setTitle(val);
+                  saveTaskDraft(t.id, { title: val });
                   scheduleFlush();
                 }}
+                onBlur={flush}
                 onKeyDown={(e) => {
                   if (e.key === "Enter") (e.target as HTMLInputElement).blur();
                 }}
@@ -7637,9 +7670,12 @@ function RowEditor({
                 <textarea
                   value={note}
                   onChange={(e) => {
-                    setNote(e.target.value);
+                    const val = e.target.value;
+                    setNote(val);
+                    saveTaskDraft(t.id, { note: val });
                     scheduleFlush();
                   }}
+                  onBlur={flush}
                   placeholder="Deep focus scratchpad… Write detailed specifications, steps, links, API snippets, or problem diagnosis here. Everything auto-saves to your task description."
                   className="flex-1 min-h-[280px] lg:min-h-0 w-full resize-none bg-transparent pt-4 text-[15px] sm:text-[16px] leading-relaxed text-zinc-100 placeholder:text-zinc-600 outline-none selection:bg-orange-500/30 font-normal"
                 />
@@ -7908,9 +7944,12 @@ function RowEditor({
                       value={prompt}
                       onChange={(e) => {
                         setForceSlashOpen(false);
-                        setPrompt(e.target.value);
+                        const val = e.target.value;
+                        setPrompt(val);
+                        saveTaskDraft(t.id, { prompt: val });
                         scheduleFlush();
                       }}
+                      onBlur={flush}
                       onKeyDown={handleComposerKeyDown}
                       placeholder={`Describe the objective for OpenCode on ${targetLabel}… (type / for commands, skills & tools)`}
                       className="w-full resize-none rounded-xl border border-zinc-800 bg-zinc-950/90 p-3.5 text-[14px] leading-relaxed text-zinc-100 outline-none placeholder:text-zinc-600 focus:border-orange-500/70 transition-colors"
@@ -7972,7 +8011,13 @@ function RowEditor({
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
-                    onClick={() => setZenNotesOpen((o) => !o)}
+                    onClick={() => {
+                      setZenNotesOpen((o) => {
+                        const next = !o;
+                        saveTaskDraft(t.id, { notesOpen: next });
+                        return next;
+                      });
+                    }}
                     className={`rounded border px-2 py-0.5 text-[10.5px] transition-colors ${
                       zenNotesOpen || note.trim()
                         ? "border-orange-500/40 bg-orange-500/10 text-orange-300"
@@ -8031,9 +8076,12 @@ function RowEditor({
                   <textarea
                     value={note}
                     onChange={(e) => {
-                      setNote(e.target.value);
+                      const val = e.target.value;
+                      setNote(val);
+                      saveTaskDraft(t.id, { note: val });
                       scheduleFlush();
                     }}
+                    onBlur={flush}
                     placeholder="Task notes, references, next steps…"
                     rows={3}
                     className="w-full resize-none rounded-lg border border-zinc-800 bg-zinc-950/90 p-2.5 text-[13px] leading-relaxed text-zinc-200 outline-none placeholder:text-zinc-600 focus:border-zinc-700"
@@ -8149,7 +8197,9 @@ function RowEditor({
                   value={replyText}
                   onChange={(e) => {
                     setForceSlashOpen(false);
-                    setReplyText(e.target.value);
+                    const val = e.target.value;
+                    setReplyText(val);
+                    saveTaskDraft(t.id, { replyText: val });
                   }}
                   onKeyDown={handleComposerKeyDown}
                   placeholder={`Steer OpenCode on ${targetLabel} (type / for skills & commands · ⌘↵ to send)…`}
@@ -8207,9 +8257,12 @@ function RowEditor({
                   className="min-w-0 flex-1 bg-transparent text-[15px] sm:text-[16px] font-semibold tracking-[-0.01em] text-zinc-100 outline-none placeholder:text-zinc-600"
                   value={title}
                   onChange={(e) => {
-                    setTitle(e.target.value);
+                    const val = e.target.value;
+                    setTitle(val);
+                    saveTaskDraft(t.id, { title: val });
                     scheduleFlush();
                   }}
+                  onBlur={flush}
                   onKeyDown={(e) => {
                     if (e.key === "Enter") (e.target as HTMLInputElement).blur();
                   }}
@@ -8231,7 +8284,13 @@ function RowEditor({
                 {configCapsuleEl}
                 <button
                   type="button"
-                  onClick={() => setNotesOpen((o) => !o)}
+                  onClick={() => {
+                    setNotesOpen((o) => {
+                      const next = !o;
+                      saveTaskDraft(t.id, { notesOpen: next });
+                      return next;
+                    });
+                  }}
                   title="Toggle task notes & context"
                   className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-[11px] transition-colors ${
                     notesOpen || note.trim()
@@ -8294,9 +8353,12 @@ function RowEditor({
                   ref={noteRef}
                   value={note}
                   onChange={(e) => {
-                    setNote(e.target.value);
+                    const val = e.target.value;
+                    setNote(val);
+                    saveTaskDraft(t.id, { note: val });
                     scheduleFlush();
                   }}
+                  onBlur={flush}
                   placeholder="Task notes, specs, steps, links, API snippets, or context…"
                   rows={2}
                   className="w-full resize-none overflow-hidden bg-transparent text-[13px] leading-relaxed text-zinc-100 placeholder:text-zinc-600 outline-none"
@@ -8319,9 +8381,12 @@ function RowEditor({
               }`}
               value={title}
               onChange={(e) => {
-                setTitle(e.target.value);
+                const val = e.target.value;
+                setTitle(val);
+                saveTaskDraft(t.id, { title: val });
                 scheduleFlush();
               }}
+              onBlur={flush}
               onKeyDown={(e) => {
                 if (e.key === "Enter") onClose();
               }}
@@ -8541,13 +8606,17 @@ function RowEditor({
                 value={inputVal}
                 onChange={(e) => {
                   setForceSlashOpen(false);
+                  const val = e.target.value;
                   if (hasSessionOutput && server) {
-                    setReplyText(e.target.value);
+                    setReplyText(val);
+                    saveTaskDraft(t.id, { replyText: val });
                   } else {
-                    setPrompt(e.target.value);
+                    setPrompt(val);
+                    saveTaskDraft(t.id, { prompt: val });
                     scheduleFlush();
                   }
                 }}
+                onBlur={flush}
                 onKeyDown={handleComposerKeyDown}
               />
               <div className="flex shrink-0 items-center gap-1 pb-0.5 text-[12px]">
@@ -9755,9 +9824,10 @@ function Timer({
     "min-h-12 rounded-md px-3 py-3 text-[13px] text-zinc-400 transition-colors duration-150 hover:bg-zinc-800 hover:text-zinc-200";
 
   // notes editor — same debounced persistence as the task list's RowEditor
-  const [notesOpen, setNotesOpen] = useState(false);
-  const [title, setTitle] = useState(task.content);
-  const [desc, setDesc] = useState(task.description ?? "");
+  const [draft] = useState(() => loadTaskDraft(task.id));
+  const [notesOpen, setNotesOpen] = useState(() => draft?.notesOpen ?? false);
+  const [title, setTitle] = useState(() => draft?.title ?? task.content);
+  const [desc, setDesc] = useState(() => draft?.note ?? task.description ?? "");
   const [saveState, setSaveState] = useState<"" | "saving" | "saved">("");
   const titleLive = useRef(title);
   titleLive.current = title;
@@ -9774,6 +9844,17 @@ function Timer({
       await onUpdate(task.id, fields);
       setSaveState("saved");
       savedTimer.current = setTimeout(() => setSaveState(""), 1000);
+      const curDraft = loadTaskDraft(task.id);
+      const toClear: Array<keyof TaskDraft> = [];
+      if (fields.content && curDraft?.title === fields.content) {
+        toClear.push("title");
+      }
+      if (fields.description && curDraft?.note === descLive.current) {
+        toClear.push("note");
+      }
+      if (toClear.length > 0) {
+        clearTaskDraft(task.id, toClear);
+      }
     } catch {
       setSaveState(""); // rollback toast already shown by onUpdate
     }
@@ -9808,7 +9889,13 @@ function Timer({
           className={`-mt-3 text-[12px] transition-colors ${
             notesOpen || task.description ? "text-orange-500" : "text-zinc-600 hover:text-zinc-400"
           }`}
-          onClick={() => setNotesOpen((o) => !o)}
+          onClick={() => {
+            setNotesOpen((o) => {
+              const next = !o;
+              saveTaskDraft(task.id, { notesOpen: next });
+              return next;
+            });
+          }}
         >
           {notesOpen ? "Hide notes" : task.description ? "View notes" : "Add notes"}
         </button>
@@ -9820,10 +9907,13 @@ function Timer({
               className="min-w-0 flex-1 bg-transparent p-0 text-[15px] outline-none"
               value={title}
               onChange={(e) => {
-                setTitle(e.target.value);
+                const val = e.target.value;
+                setTitle(val);
+                saveTaskDraft(task.id, { title: val });
                 clearTimeout(debRef.current);
                 debRef.current = setTimeout(flush, 500);
               }}
+              onBlur={flush}
             />
             {saveState && (
               <span className="shrink-0 text-[12px] text-zinc-500">
@@ -9838,10 +9928,13 @@ function Timer({
             rows={3}
             value={desc}
             onChange={(e) => {
-              setDesc(e.target.value);
+              const val = e.target.value;
+              setDesc(val);
+              saveTaskDraft(task.id, { note: val });
               clearTimeout(debRef.current);
               debRef.current = setTimeout(flush, 500);
             }}
+            onBlur={flush}
           />
         </div>
       )}
