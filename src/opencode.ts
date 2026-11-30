@@ -789,6 +789,84 @@ export type TaskMeta = {
   jira?: string;
 };
 
+export interface TaskDraft {
+  title?: string;
+  note?: string;
+  prompt?: string;
+  replyText?: string;
+  notesOpen?: boolean;
+}
+
+const DRAFTS_KEY = "tb_task_drafts";
+
+export function loadTaskDraft(taskId: string): TaskDraft | undefined {
+  if (!taskId || typeof window === "undefined") return undefined;
+  try {
+    const raw = localStorage.getItem(DRAFTS_KEY);
+    if (!raw) return undefined;
+    const drafts = JSON.parse(raw) as Record<string, TaskDraft>;
+    return drafts[taskId];
+  } catch {
+    return undefined;
+  }
+}
+
+export function saveTaskDraft(taskId: string, patch: Partial<TaskDraft>) {
+  if (!taskId || typeof window === "undefined") return;
+  try {
+    const raw = localStorage.getItem(DRAFTS_KEY);
+    const drafts = raw ? (JSON.parse(raw) as Record<string, TaskDraft>) : {};
+    const current = drafts[taskId] ?? {};
+    const updated: TaskDraft = { ...current, ...patch };
+    const hasContent = Boolean(
+      updated.title?.trim() ||
+      updated.note?.trim() ||
+      updated.prompt?.trim() ||
+      updated.replyText?.trim() ||
+      updated.notesOpen
+    );
+    if (hasContent) {
+      drafts[taskId] = updated;
+    } else {
+      delete drafts[taskId];
+    }
+    localStorage.setItem(DRAFTS_KEY, JSON.stringify(drafts));
+  } catch {
+    /* ignore storage errors */
+  }
+}
+
+export function clearTaskDraft(taskId: string, fields?: Array<keyof TaskDraft>) {
+  if (!taskId || typeof window === "undefined") return;
+  try {
+    const raw = localStorage.getItem(DRAFTS_KEY);
+    if (!raw) return;
+    const drafts = JSON.parse(raw) as Record<string, TaskDraft>;
+    if (!drafts[taskId]) return;
+    if (!fields || fields.length === 0) {
+      delete drafts[taskId];
+    } else {
+      for (const f of fields) {
+        delete drafts[taskId][f];
+      }
+      const rem = drafts[taskId];
+      const hasContent = Boolean(
+        rem.title?.trim() ||
+        rem.note?.trim() ||
+        rem.prompt?.trim() ||
+        rem.replyText?.trim() ||
+        rem.notesOpen
+      );
+      if (!hasContent) {
+        delete drafts[taskId];
+      }
+    }
+    localStorage.setItem(DRAFTS_KEY, JSON.stringify(drafts));
+  } catch {
+    /* ignore storage errors */
+  }
+}
+
 const META_RE = /\[opencode:([^\]]+)\]\s*$/;
 const JIRA_KEY_RE = /\b([A-Z][A-Z0-9_]{1,15}-\d+)\b/;
 
@@ -891,13 +969,9 @@ export function parseTaskDescription(desc?: string | null): TaskMeta {
     };
   }
 
-  const lines = body.split("\n");
-  if (lines.length === 1) {
-    return { note: lines[0].trim(), prompt: "", repo, server, model, sessions, queued, jira };
-  }
   return {
-    note: lines[0].trim(),
-    prompt: lines.slice(1).join("\n").trim(),
+    note: body.trim(),
+    prompt: "",
     repo,
     server,
     model,
