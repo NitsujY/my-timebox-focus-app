@@ -937,7 +937,7 @@ export default function App() {
       mode?: "save" | "drive" | "agent";
     },
   ) => {
-    const p = parseAdd(raw, sections, ocConfig.servers);
+    const p = parseAdd(raw, sections, ocConfig.servers, ocProjectsByServer);
     if (!p.content) return;
     const sectionId = (p.sectionName && sections[p.sectionName.toLowerCase()]) || fallbackSection;
     const repo = extra?.repo || p.repo || "";
@@ -3859,7 +3859,8 @@ function FocusView({
                 onAddProject={onAddProject}
                 onRefreshProjects={onRefreshProjects}
                 defaultServerId={defaultServerId}
-                placeholder="＋ Add to Focus… (~server @repo // prompt or Tab)"
+                label="Add to Focus"
+                placeholder="What needs your focus? (@project, 25m, p1)"
                 hotkey="n"
                 sections={sections}
                 onAdd={(raw, extra) => onAdd(raw, focusId, extra)}
@@ -3877,7 +3878,8 @@ function FocusView({
                 onAddProject={onAddProject}
                 onRefreshProjects={onRefreshProjects}
                 defaultServerId={defaultServerId}
-                placeholder="＋ Add to Buffer… (hotkey b)"
+                label="Add to Buffer"
+                placeholder="Add to buffer… (@project, 25m, p1)"
                 hotkey="b"
                 sections={sections}
                 onAdd={(raw, extra) => onAdd(raw, bufferId, extra)}
@@ -8923,6 +8925,7 @@ function resolveLastWorkableTarget(
 }
 
 function AddRow({
+  label,
   placeholder,
   hotkey,
   alwaysOpen,
@@ -8940,6 +8943,7 @@ function AddRow({
   sections,
   onAdd,
 }: {
+  label?: string;
   placeholder: string;
   hotkey?: string;
   alwaysOpen?: boolean;
@@ -8970,6 +8974,7 @@ function AddRow({
   const [showCustomFolder, setShowCustomFolder] = useState(false);
   const [customFolderDir, setCustomFolderDir] = useState("");
   const [refreshingProjects, setRefreshingProjects] = useState(false);
+  const containerRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const promptRef = useRef<HTMLTextAreaElement>(null);
   const userTouchedTargetRef = useRef(false);
@@ -8994,7 +8999,8 @@ function AddRow({
         !e.metaKey &&
         !e.ctrlKey &&
         !(e.target instanceof HTMLInputElement) &&
-        !(e.target instanceof HTMLTextAreaElement)
+        !(e.target instanceof HTMLTextAreaElement) &&
+        !(e.target instanceof HTMLSelectElement)
       ) {
         e.preventDefault();
         setOpen(true);
@@ -9011,13 +9017,9 @@ function AddRow({
   const parsed = parseAdd(v, sections, ocServers, ocProjectsByServer);
   const effectiveServerId =
     parsed.server ||
-    (showDetails || defaultToLastWorkableTarget
-      ? pickedServerId === "none"
-        ? ""
-        : pickedServerId
-      : parsed.repo || parsed.prompt || promptText.trim()
-        ? defaultServerId
-        : "");
+    (pickedServerId === "none"
+      ? ""
+      : pickedServerId || (parsed.repo || parsed.prompt || promptText.trim() ? defaultServerId : ""));
   const activeSrvObj =
     ocServers.find((s) => s.id === (effectiveServerId || defaultServerId)) ?? ocServers[0];
   const discoveredProjects = ocProjectsByServer?.[effectiveServerId || defaultServerId] ?? [];
@@ -9029,12 +9031,7 @@ function AddRow({
   const defaultModelObj = serverModels.find((m) => m.isDefault);
   const effectiveDefaultModel = activeSrvObj?.defaultModel || defaultModelObj?.key || "";
   const effectiveRepo =
-    parsed.repo ||
-    (showDetails || defaultToLastWorkableTarget
-      ? pickedServerId === "none"
-        ? ""
-        : pickedRepo
-      : "");
+    parsed.repo || (pickedServerId === "none" ? "" : pickedRepo);
   const isTargetServerOnline = effectiveServerId
     ? (ocServerOnlineById[effectiveServerId] ?? ocConnected)
     : false;
@@ -9050,13 +9047,25 @@ function AddRow({
       ? `${srvRoot.replace(/\/+$/, "")}/${rawDir.slice(2)}`
       : rawDir;
     const derivedLabel = pathToRepoLabel(resolvedDir, srvRoot);
+    const targetSrvId = effectiveServerId || defaultServerId || ocServers[0]?.id || "local";
     if (onAddProject) {
-      onAddProject(effectiveServerId || defaultServerId, derivedLabel, resolvedDir);
+      onAddProject(targetSrvId, derivedLabel, resolvedDir);
     }
     userTouchedTargetRef.current = true;
+    if (pickedServerId === "none" || !pickedServerId) {
+      setPickedServerId(targetSrvId);
+    }
     setPickedRepo(derivedLabel);
     setCustomFolderDir("");
     setShowCustomFolder(false);
+  };
+
+  const closeComposer = () => {
+    setV("");
+    setPromptText("");
+    setShowDetails(false);
+    setShowCustomFolder(false);
+    if (!alwaysOpen) setOpen(false);
   };
 
   const submit = (mode: "save" | "drive" | "agent" = "save") => {
@@ -9092,43 +9101,71 @@ function AddRow({
     } else {
       setPickedModel("");
     }
-    if (!alwaysOpen) setShowDetails(false);
+    if (!alwaysOpen) {
+      setShowDetails(false);
+      setShowCustomFolder(false);
+    }
   };
 
   if (!open)
     return (
       <button
-        className={`${inline ? "min-h-11 shrink-0" : "min-h-11 w-full"} rounded-md px-2 text-left text-[13px] text-zinc-600 transition-colors duration-150 hover:bg-zinc-900/50`}
+        type="button"
+        className={`${
+          inline
+            ? "min-h-11 shrink-0 px-2"
+            : "flex min-h-10 w-full items-center justify-between gap-2 rounded-lg border border-zinc-800/80 bg-zinc-900/30 px-3 py-2 text-[13px] text-zinc-400 hover:border-zinc-700 hover:bg-zinc-900/80 hover:text-zinc-100 active:scale-[0.99]"
+        } text-left transition-all duration-150`}
         onClick={() => setOpen(true)}
       >
-        {placeholder}
+        <span className="flex items-center gap-2 font-medium">
+          <span className="text-orange-500">+</span>
+          <span>{label || placeholder}</span>
+        </span>
+        {hotkey && !inline && (
+          <kbd className="rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 font-mono text-[10px] uppercase text-zinc-500">
+            {hotkey}
+          </kbd>
+        )}
       </button>
     );
+
   return (
     <div
+      ref={containerRef}
+      onBlur={(e) => {
+        if (
+          !alwaysOpen &&
+          !inline &&
+          !showDetails &&
+          !showCustomFolder &&
+          !v.trim() &&
+          !promptText.trim() &&
+          !e.currentTarget.contains(e.relatedTarget as Node | null)
+        ) {
+          setOpen(false);
+        }
+      }}
       className={
         inline
           ? "min-w-0 flex-1 py-1"
-          : `mt-1.5 rounded-md border transition-colors ${
-              showDetails || v.trim()
-                ? "border-zinc-800 bg-zinc-900/60"
-                : "border-transparent"
-            }`
+          : "mt-1.5 overflow-hidden rounded-lg border border-zinc-700/80 bg-zinc-900/90 shadow-lg shadow-black/40 transition-colors focus-within:border-zinc-600"
       }
     >
-      <div className={`flex items-center gap-1.5 ${inline ? "" : "px-2.5 py-1.5"}`}>
+      {/* Row 1: Task Title Input */}
+      <div className={`flex items-center gap-1.5 ${inline ? "" : "px-3 pt-2.5 pb-2"}`}>
         <input
           ref={inputRef}
           className={
             inline
               ? input
-              : "min-w-0 flex-1 bg-transparent py-1 text-[14px] text-zinc-100 outline-none placeholder:text-zinc-600"
+              : "min-w-0 flex-1 bg-transparent text-[13.5px] font-medium text-zinc-100 outline-none placeholder:font-normal placeholder:text-zinc-500"
           }
           placeholder={placeholder}
           value={v}
           onChange={(e) => setV(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === "Tab" && !e.shiftKey && !inline && !showDetails && v.trim()) {
+            if (e.key === "Tab" && !e.shiftKey && !inline && !showDetails) {
               e.preventDefault();
               setShowDetails(true);
               setTimeout(() => promptRef.current?.focus(), 20);
@@ -9139,32 +9176,29 @@ function AddRow({
               e.preventDefault();
               submit("save");
             } else if (e.key === "Escape") {
-              setV("");
-              setShowDetails(false);
-              if (!alwaysOpen) setOpen(false);
+              e.preventDefault();
+              closeComposer();
             }
           }}
-          onBlur={() => {
-            if (!alwaysOpen && !showDetails && !v.trim()) setOpen(false);
-          }}
         />
-        {!inline && (
+        {!inline && !alwaysOpen && (
           <button
             type="button"
-            onClick={() => setShowDetails((s) => !s)}
-            className="shrink-0 rounded px-2 py-1 font-mono text-[11px] text-zinc-500 hover:bg-zinc-800 hover:text-zinc-300"
-            title="Choose execution server, project repo & prompt (Tab)"
+            onClick={closeComposer}
+            className="shrink-0 rounded px-1.5 py-0.5 text-[12px] text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
+            title="Cancel (Esc)"
+            aria-label="Cancel"
           >
-            {showDetails ? "Hide" : `${targetLabel} ▾`}
+            ×
           </button>
         )}
       </div>
 
-      {showDetails && !inline && (
-        <div className="space-y-2.5 border-t border-zinc-800/70 px-3 pt-2.5 pb-3 text-[12px]">
-          {/* Single Unified Server → Project Bar */}
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className="text-zinc-500">Target:</span>
+      {/* Row 2: Direct Target & Project Selection (always accessible in sidebar) */}
+      {!inline && (
+        <div className="space-y-2 border-t border-zinc-800/70 px-3 py-2 text-[12px]">
+          {/* Server Target Pills */}
+          <div className="flex flex-wrap items-center gap-1">
             <button
               type="button"
               onClick={() => {
@@ -9172,13 +9206,13 @@ function AddRow({
                 setPickedServerId("none");
                 setPickedRepo("");
               }}
-              className={`inline-flex items-center gap-1.5 rounded px-2 py-0.5 font-mono text-[11px] ${
+              className={`inline-flex items-center gap-1 rounded px-2 py-0.5 font-mono text-[10.5px] transition-colors ${
                 !effectiveServerId
                   ? "bg-zinc-200 font-medium text-zinc-950"
-                  : "bg-zinc-800/70 text-zinc-400 hover:text-zinc-200"
+                  : "bg-zinc-800/70 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
               }`}
             >
-              <span>None (Human)</span>
+              <span>Human</span>
             </button>
             {ocServers.map((s) => {
               const active = effectiveServerId === s.id;
@@ -9189,16 +9223,19 @@ function AddRow({
                   type="button"
                   onClick={() => {
                     userTouchedTargetRef.current = true;
-                    const nextRepos = s.repos?.length ? s.repos : KNOWN_REPOS;
+                    const nextRepos = mergeRepos(
+                      s.repos?.length ? s.repos : KNOWN_REPOS,
+                      ocProjectsByServer?.[s.id] ?? [],
+                    );
                     setPickedServerId(s.id);
                     if (pickedRepo && !nextRepos.some((r) => r.label === pickedRepo)) {
                       setPickedRepo(nextRepos[0]?.label ?? "");
                     }
                   }}
-                  className={`inline-flex items-center gap-1.5 rounded px-2 py-0.5 font-mono text-[11px] ${
+                  className={`inline-flex items-center gap-1.5 rounded px-2 py-0.5 font-mono text-[10.5px] transition-colors ${
                     active
                       ? "bg-zinc-200 font-medium text-zinc-950"
-                      : "bg-zinc-800/70 text-zinc-400 hover:text-zinc-200"
+                      : "bg-zinc-800/70 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
                   }`}
                 >
                   <span
@@ -9214,86 +9251,81 @@ function AddRow({
                 </button>
               );
             })}
+          </div>
 
-            <span className="text-zinc-600">/</span>
+          {/* Project Selector Row */}
+          <div className="flex items-center gap-1.5">
+            <select
+              aria-label="Project repository"
+              value={effectiveRepo}
+              onChange={(e) => {
+                if (e.target.value === "__add_custom__") {
+                  setShowCustomFolder(true);
+                  return;
+                }
+                userTouchedTargetRef.current = true;
+                setShowCustomFolder(false);
+                if (e.target.value && (pickedServerId === "none" || !pickedServerId)) {
+                  setPickedServerId(effectiveServerId || defaultServerId || ocServers[0]?.id || "local");
+                }
+                setPickedRepo(e.target.value);
+              }}
+              className="min-w-0 flex-1 rounded border border-zinc-800 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-200 outline-none transition-colors hover:border-zinc-700 focus:border-orange-500/70"
+            >
+              <option value="">~ ({activeSrvObj?.defaultDir || "/Users/justinyu"})</option>
+              {serverRepos.map((r) => (
+                <option key={r.label} value={r.label}>
+                  {shortRepo(r.label)} ({r.dir})
+                </option>
+              ))}
+              <option value="__add_custom__">+ Open other folder…</option>
+            </select>
 
-            <div className="flex items-center gap-1">
-              <select
-                value={pickedRepo}
-                onChange={(e) => {
-                  if (e.target.value === "__add_custom__") {
-                    setShowCustomFolder(true);
-                    return;
-                  }
-                  userTouchedTargetRef.current = true;
-                  setShowCustomFolder(false);
-                  setPickedRepo(e.target.value);
-                }}
-                className="rounded border border-zinc-800 bg-zinc-950 px-2 py-0.5 font-mono text-[11px] text-zinc-200 outline-none"
-              >
-                <option value="">~ ({activeSrvObj?.defaultDir || "/Users/justinyu"})</option>
-                {serverRepos.map((r) => (
-                  <option key={r.label} value={r.label}>
-                    {shortRepo(r.label)} ({r.dir})
-                  </option>
-                ))}
-                <option value="__add_custom__">+ Open other folder…</option>
-              </select>
-
+            {onRefreshProjects && (
               <button
                 type="button"
                 disabled={refreshingProjects}
                 onClick={async () => {
-                  if (onRefreshProjects) {
-                    setRefreshingProjects(true);
-                    try {
-                      await onRefreshProjects(effectiveServerId);
-                    } finally {
-                      setRefreshingProjects(false);
-                    }
+                  setRefreshingProjects(true);
+                  try {
+                    await onRefreshProjects(effectiveServerId || defaultServerId);
+                  } finally {
+                    setRefreshingProjects(false);
                   }
                 }}
                 title="Refresh projects from OpenCode"
-                className="rounded border border-zinc-800 bg-zinc-900/80 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400 hover:border-zinc-700 hover:text-zinc-200 disabled:opacity-50"
+                className="shrink-0 rounded border border-zinc-800 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-400 transition-colors hover:border-zinc-700 hover:text-zinc-200 disabled:opacity-50"
               >
                 {refreshingProjects ? "…" : "⟳"}
               </button>
-            </div>
+            )}
 
-            <span className="ml-auto text-zinc-500">Model:</span>
-            <select
-              aria-label="OpenCode model"
-              value={pickedModel}
-              onChange={(e) => {
-                userTouchedTargetRef.current = true;
-                setPickedModel(e.target.value);
-              }}
-              className="max-w-52 truncate rounded border border-zinc-800 bg-zinc-950 px-2 py-0.5 font-mono text-[11px] text-zinc-200 outline-none"
+            <button
+              type="button"
+              onClick={() => setShowDetails((s) => !s)}
+              className={`shrink-0 rounded border px-2 py-1 font-mono text-[10.5px] transition-colors ${
+                showDetails || promptText.trim() || pickedModel
+                  ? "border-zinc-700 bg-zinc-800 text-zinc-200"
+                  : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+              }`}
+              title="Toggle model & prompt (Tab)"
             >
-              <option value="">
-                {effectiveDefaultModel
-                  ? `Default (${shortModelLabel(effectiveDefaultModel, serverModels)})`
-                  : defaultModelObj
-                    ? `Default (${defaultModelObj.name})`
-                    : "Default model"}
-              </option>
-              {serverModels.map((m) => (
-                <option key={m.key} value={m.key}>
-                  {m.name} ({m.providerID})
-                </option>
-              ))}
-            </select>
+              {showDetails ? "Less" : "Prompt ▾"}
+            </button>
           </div>
 
           {showCustomFolder && (
-            <div className="flex w-full items-center gap-1.5 rounded border border-zinc-800 bg-zinc-950/70 p-1.5">
+            <div className="flex w-full items-center gap-1.5 rounded border border-zinc-800 bg-zinc-950/80 p-1.5">
               <input
                 type="text"
                 placeholder={`Path (e.g. ~/Develop/my-project or ${activeSrvObj?.defaultDir || "/Users/justinyu"}/...)`}
                 value={customFolderDir}
                 onChange={(e) => setCustomFolderDir(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter") handleAddCustomFolder();
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    handleAddCustomFolder();
+                  }
                   if (e.key === "Escape") setShowCustomFolder(false);
                 }}
                 className="min-w-0 flex-1 rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono text-[11px] text-zinc-200 outline-none placeholder:text-zinc-600 focus:border-orange-500"
@@ -9304,57 +9336,111 @@ function AddRow({
                 onClick={handleAddCustomFolder}
                 className="shrink-0 rounded bg-orange-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-orange-500"
               >
-                Add & Select
+                Add
               </button>
               <button
                 type="button"
                 onClick={() => setShowCustomFolder(false)}
-                className="shrink-0 text-[11px] text-zinc-500 hover:text-zinc-300"
+                className="shrink-0 px-1 text-[11px] text-zinc-500 hover:text-zinc-300"
               >
-                Cancel
+                ×
               </button>
             </div>
           )}
 
-          <textarea
-            ref={promptRef}
-            rows={2}
-            value={promptText}
-            onChange={(e) => setPromptText(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-                e.preventDefault();
-                submit(disableAgentAction ? "save" : "agent");
-              }
-            }}
-            placeholder={`Prompt for ${targetLabel}…`}
-            className="w-full resize-none rounded border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-[13px] leading-relaxed text-zinc-200 outline-none placeholder:text-zinc-600 focus:border-zinc-700"
-          />
-
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="font-mono text-[11px] text-zinc-500">
-              {disableAgentAction
-                ? "Enter or ⌘Enter saves to Backlog"
-                : isTargetServerOnline
-                ? `${effectiveServerId} online · ⌘Enter runs agent`
-                : `${effectiveServerId} offline · ⌘Enter queues in Todoist`}
-            </span>
-            <div className="flex items-center gap-1.5">
-              <button type="button" onClick={() => submit("save")} className={btn}>
-                Save task
-              </button>
-              {!disableAgentAction && (
-                <button
-                  type="button"
-                  onClick={() => submit("agent")}
-                  className="rounded bg-orange-600 px-3 py-1 text-[12px] font-medium text-white hover:bg-orange-500"
-                >
-                  {isTargetServerOnline
-                    ? `Run on ${targetLabel} ⌘↵`
-                    : `Queue for ${targetLabel} ⌘↵`}
-                </button>
+          {/* Optional Model & Prompt Section */}
+          {showDetails && (
+            <div className="space-y-2 pt-0.5">
+              {effectiveServerId && (
+                <div className="flex items-center gap-2">
+                  <span className="shrink-0 font-mono text-[10.5px] text-zinc-500">Model</span>
+                  <select
+                    aria-label="OpenCode model"
+                    value={pickedModel}
+                    onChange={(e) => {
+                      userTouchedTargetRef.current = true;
+                      setPickedModel(e.target.value);
+                    }}
+                    className="min-w-0 flex-1 truncate rounded border border-zinc-800 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-200 outline-none transition-colors hover:border-zinc-700 focus:border-orange-500/70"
+                  >
+                    <option value="">
+                      {effectiveDefaultModel
+                        ? `Default (${shortModelLabel(effectiveDefaultModel, serverModels)})`
+                        : defaultModelObj
+                          ? `Default (${defaultModelObj.name})`
+                          : "Default model"}
+                    </option>
+                    {serverModels.map((m) => (
+                      <option key={m.key} value={m.key}>
+                        {m.name} ({m.providerID})
+                      </option>
+                    ))}
+                  </select>
+                </div>
               )}
+
+              <textarea
+                ref={promptRef}
+                rows={2}
+                value={promptText}
+                onChange={(e) => setPromptText(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                    e.preventDefault();
+                    submit(disableAgentAction ? "save" : "agent");
+                  } else if (e.key === "Escape") {
+                    e.preventDefault();
+                    closeComposer();
+                  }
+                }}
+                placeholder={`Agent prompt for ${targetLabel}…`}
+                className="w-full resize-none rounded border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-[12.5px] leading-relaxed text-zinc-200 outline-none placeholder:text-zinc-600 focus:border-zinc-700"
+              />
             </div>
+          )}
+        </div>
+      )}
+
+      {/* Row 3: Action Footer */}
+      {!inline && (
+        <div className="flex items-center justify-between gap-2 border-t border-zinc-800/70 bg-zinc-950/50 px-3 py-1.5">
+          <span className="flex items-center gap-1.5 truncate font-mono text-[10.5px] text-zinc-500">
+            {disableAgentAction ? (
+              "Backlog · ↵ to save"
+            ) : !effectiveServerId ? (
+              "Human task · ↵ to save"
+            ) : (
+              <>
+                <span
+                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                    isTargetServerOnline ? "bg-emerald-400" : "bg-zinc-600"
+                  }`}
+                />
+                <span className="truncate">
+                  {isTargetServerOnline ? `${targetLabel} ready` : `${targetLabel} offline`}
+                </span>
+              </>
+            )}
+          </span>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => submit("save")}
+              disabled={!v.trim()}
+              className="rounded border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-[11.5px] font-medium text-zinc-200 transition-colors hover:border-zinc-700 hover:bg-zinc-800 active:translate-y-px disabled:pointer-events-none disabled:opacity-40"
+            >
+              Save ↵
+            </button>
+            {!disableAgentAction && effectiveServerId && (
+              <button
+                type="button"
+                onClick={() => submit("agent")}
+                disabled={!v.trim()}
+                className="rounded bg-orange-600 px-2.5 py-1 text-[11.5px] font-medium text-white transition-colors hover:bg-orange-500 active:translate-y-px disabled:pointer-events-none disabled:opacity-40"
+              >
+                {isTargetServerOnline ? "Run ⌘↵" : "Queue ⌘↵"}
+              </button>
+            )}
           </div>
         </div>
       )}
