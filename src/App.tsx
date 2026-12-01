@@ -986,6 +986,11 @@ export default function App() {
             serverId,
             modelKey: model || undefined,
           });
+          saveLastWorkableTarget({
+            server: serverId,
+            repo: repo || undefined,
+            model: model || undefined,
+          });
           linkedSessions.push(sid);
           if (jiraKey) {
             void syncSessionToJiraIssue({
@@ -1388,6 +1393,11 @@ export default function App() {
             }
           }
         }
+        saveLastWorkableTarget({
+          server: serverId,
+          repo: repoLabel || undefined,
+          model: modelKey || undefined,
+        });
       } catch {
         const nextDesc = formatTaskDescription({
           note: effectiveNote,
@@ -3840,6 +3850,7 @@ function FocusView({
 
             {focusId && (
               <AddRow
+                defaultToLastWorkableTarget
                 ocConnected={ocConnected}
                 ocServers={ocServers}
                 ocServerOnlineById={ocServerOnlineById}
@@ -3857,6 +3868,7 @@ function FocusView({
 
             {bufferId && (
               <AddRow
+                defaultToLastWorkableTarget
                 ocConnected={ocConnected}
                 ocServers={ocServers}
                 ocServerOnlineById={ocServerOnlineById}
@@ -8865,12 +8877,58 @@ function DurationChips({
   );
 }
 
+const LAST_WORKABLE_TARGET_KEY = "tb_last_workable_target";
+
+type WorkableTarget = {
+  server: string;
+  repo?: string;
+  model?: string;
+};
+
+function saveLastWorkableTarget(target: WorkableTarget) {
+  if (!target.server) return;
+  save(LAST_WORKABLE_TARGET_KEY, {
+    server: target.server,
+    ...(target.repo ? { repo: target.repo } : {}),
+    ...(target.model ? { model: target.model } : {}),
+  });
+}
+
+function resolveLastWorkableTarget(
+  ocServers: OpenCodeServer[],
+  ocServerOnlineById: Record<string, boolean>,
+  defaultServerId: string,
+): WorkableTarget {
+  const saved = load<WorkableTarget | null>(LAST_WORKABLE_TARGET_KEY, null);
+  const hasServer = (id?: string) => Boolean(id && ocServers.some((s) => s.id === id));
+  const isOnline = (id?: string) => Boolean(id && hasServer(id) && ocServerOnlineById[id]);
+
+  if (saved?.server && isOnline(saved.server)) {
+    return saved;
+  }
+  if (isOnline(defaultServerId)) {
+    return { server: defaultServerId };
+  }
+  const firstOnline = ocServers.find((s) => ocServerOnlineById[s.id]);
+  if (firstOnline) {
+    return { server: firstOnline.id };
+  }
+  if (saved?.server && hasServer(saved.server)) {
+    return saved;
+  }
+  if (hasServer(defaultServerId)) {
+    return { server: defaultServerId };
+  }
+  return { server: ocServers[0]?.id || defaultServerId || "" };
+}
+
 function AddRow({
   placeholder,
   hotkey,
   alwaysOpen,
   inline,
   disableAgentAction = false,
+  defaultToLastWorkableTarget = false,
   ocConnected = false,
   ocServers = [],
   ocServerOnlineById = {},
@@ -8887,6 +8945,7 @@ function AddRow({
   alwaysOpen?: boolean;
   inline?: boolean;
   disableAgentAction?: boolean;
+  defaultToLastWorkableTarget?: boolean;
   ocConnected?: boolean;
   ocServers?: OpenCodeServer[];
   ocServerOnlineById?: Record<string, boolean>;
@@ -8902,18 +8961,30 @@ function AddRow({
   const [v, setV] = useState("");
   const [showDetails, setShowDetails] = useState(false);
   const [promptText, setPromptText] = useState("");
-  const [pickedRepo, setPickedRepo] = useState("");
-  const [pickedServerId, setPickedServerId] = useState(defaultServerId);
-  const [pickedModel, setPickedModel] = useState("");
+  const initialTarget = defaultToLastWorkableTarget
+    ? resolveLastWorkableTarget(ocServers, ocServerOnlineById, defaultServerId)
+    : { server: defaultServerId, repo: "", model: "" };
+  const [pickedRepo, setPickedRepo] = useState(initialTarget.repo || "");
+  const [pickedServerId, setPickedServerId] = useState(initialTarget.server);
+  const [pickedModel, setPickedModel] = useState(initialTarget.model || "");
   const [showCustomFolder, setShowCustomFolder] = useState(false);
   const [customFolderDir, setCustomFolderDir] = useState("");
   const [refreshingProjects, setRefreshingProjects] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const promptRef = useRef<HTMLTextAreaElement>(null);
+  const userTouchedTargetRef = useRef(false);
 
   useEffect(() => {
-    setPickedServerId(defaultServerId);
-  }, [defaultServerId]);
+    if (userTouchedTargetRef.current) return;
+    if (defaultToLastWorkableTarget) {
+      const next = resolveLastWorkableTarget(ocServers, ocServerOnlineById, defaultServerId);
+      setPickedServerId(next.server);
+      setPickedRepo(next.repo || "");
+      setPickedModel(next.model || "");
+    } else {
+      setPickedServerId(defaultServerId);
+    }
+  }, [defaultToLastWorkableTarget, defaultServerId, ocServers, ocServerOnlineById]);
 
   useEffect(() => {
     if (!hotkey) return;
@@ -8940,7 +9011,7 @@ function AddRow({
   const parsed = parseAdd(v, sections, ocServers, ocProjectsByServer);
   const effectiveServerId =
     parsed.server ||
-    (showDetails
+    (showDetails || defaultToLastWorkableTarget
       ? pickedServerId === "none"
         ? ""
         : pickedServerId
@@ -8957,7 +9028,13 @@ function AddRow({
   const serverModels = ocModelsByServer[effectiveServerId || defaultServerId] ?? [];
   const defaultModelObj = serverModels.find((m) => m.isDefault);
   const effectiveDefaultModel = activeSrvObj?.defaultModel || defaultModelObj?.key || "";
-  const effectiveRepo = parsed.repo || (showDetails ? pickedRepo : "");
+  const effectiveRepo =
+    parsed.repo ||
+    (showDetails || defaultToLastWorkableTarget
+      ? pickedServerId === "none"
+        ? ""
+        : pickedRepo
+      : "");
   const isTargetServerOnline = effectiveServerId
     ? (ocServerOnlineById[effectiveServerId] ?? ocConnected)
     : false;
@@ -8976,6 +9053,7 @@ function AddRow({
     if (onAddProject) {
       onAddProject(effectiveServerId || defaultServerId, derivedLabel, resolvedDir);
     }
+    userTouchedTargetRef.current = true;
     setPickedRepo(derivedLabel);
     setCustomFolderDir("");
     setShowCustomFolder(false);
@@ -8988,16 +9066,32 @@ function AddRow({
     const agentMode = mode === "agent";
     const serverToUse =
       effectiveServerId || (agentMode ? defaultServerId : undefined);
+    const modelToUse = pickedModel || (serverToUse ? effectiveDefaultModel : undefined);
+    if (serverToUse) {
+      saveLastWorkableTarget({
+        server: serverToUse,
+        repo: effectiveRepo || undefined,
+        model: pickedModel || undefined,
+      });
+    }
     onAdd(raw, {
       repo: effectiveRepo || undefined,
       server: serverToUse || undefined,
-      model: pickedModel || (serverToUse ? effectiveDefaultModel : undefined),
+      model: modelToUse,
       prompt: combinedPrompt || undefined,
       mode,
     });
     setV("");
     setPromptText("");
-    setPickedModel("");
+    userTouchedTargetRef.current = false;
+    if (defaultToLastWorkableTarget) {
+      const next = resolveLastWorkableTarget(ocServers, ocServerOnlineById, defaultServerId);
+      setPickedServerId(next.server);
+      setPickedRepo(next.repo || "");
+      setPickedModel(next.model || "");
+    } else {
+      setPickedModel("");
+    }
     if (!alwaysOpen) setShowDetails(false);
   };
 
@@ -9074,6 +9168,7 @@ function AddRow({
             <button
               type="button"
               onClick={() => {
+                userTouchedTargetRef.current = true;
                 setPickedServerId("none");
                 setPickedRepo("");
               }}
@@ -9093,6 +9188,7 @@ function AddRow({
                   key={s.id}
                   type="button"
                   onClick={() => {
+                    userTouchedTargetRef.current = true;
                     const nextRepos = s.repos?.length ? s.repos : KNOWN_REPOS;
                     setPickedServerId(s.id);
                     if (pickedRepo && !nextRepos.some((r) => r.label === pickedRepo)) {
@@ -9129,6 +9225,7 @@ function AddRow({
                     setShowCustomFolder(true);
                     return;
                   }
+                  userTouchedTargetRef.current = true;
                   setShowCustomFolder(false);
                   setPickedRepo(e.target.value);
                 }}
@@ -9167,7 +9264,10 @@ function AddRow({
             <select
               aria-label="OpenCode model"
               value={pickedModel}
-              onChange={(e) => setPickedModel(e.target.value)}
+              onChange={(e) => {
+                userTouchedTargetRef.current = true;
+                setPickedModel(e.target.value);
+              }}
               className="max-w-52 truncate rounded border border-zinc-800 bg-zinc-950 px-2 py-0.5 font-mono text-[11px] text-zinc-200 outline-none"
             >
               <option value="">
