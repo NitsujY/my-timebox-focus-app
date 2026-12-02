@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { handleOAuthCallback, load, refreshToken, save, startOAuth } from "./auth";
 import {
   deviceConfig,
@@ -5361,6 +5361,8 @@ function SessionThread({
     const scrollContainer = el.closest(".overflow-y-auto") as HTMLElement | null;
     if (!scrollContainer) return;
 
+    handleContainerScroll();
+
     let ticking = false;
     const onScroll = () => {
       if (!ticking) {
@@ -6693,6 +6695,8 @@ function RowEditor({
   const threadScrollRef = useRef<HTMLDivElement>(null);
   const zenThreadScrollRef = useRef<HTMLDivElement>(null);
   const followLiveRef = useRef(true);
+  const needsInitialScrollRef = useRef(true);
+  const scrolledForTurnsRef = useRef(false);
 
   useEffect(() => {
     if (liveSession?.modelKey && !userChangedModelRef.current) {
@@ -7133,6 +7137,35 @@ function RowEditor({
     }, 15_000);
     return () => window.clearTimeout(timer);
   }, [pendingSteer, turns, liveSession?.status]);
+
+  const hasThreadContent = Boolean(
+    turns.length > 0 ||
+      pendingSteer ||
+      summary?.lastAssistantText ||
+      summary?.lastToolCall ||
+      liveSession?.form ||
+      liveSession?.permission,
+  );
+
+  // Reset initial scroll state when switching tasks, active session, or zen mode
+  useLayoutEffect(() => {
+    needsInitialScrollRef.current = true;
+    scrolledForTurnsRef.current = false;
+    followLiveRef.current = true;
+  }, [t.id, activeSid, zen]);
+
+  // Scroll to bottom when entering a task thread, toggling zen, or when turns first load
+  useLayoutEffect(() => {
+    if (!hasThreadContent) return;
+    const needTurnsScroll = turns.length > 0 && !scrolledForTurnsRef.current;
+    if (!needsInitialScrollRef.current && !needTurnsScroll) return;
+    needsInitialScrollRef.current = false;
+    if (turns.length > 0) {
+      scrolledForTurnsRef.current = true;
+    }
+    followLiveRef.current = true;
+    scrollThreadToBottom(false);
+  }, [t.id, activeSid, zen, hasThreadContent, turns.length, scrollThreadToBottom]);
 
   // Follow live response as new steps, reasoning, and text stream in
   useEffect(() => {
