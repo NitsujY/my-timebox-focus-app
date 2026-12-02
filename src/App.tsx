@@ -7622,6 +7622,14 @@ function RowEditor({
     }
   };
 
+  const sessionCost = liveSession?.cost ?? summary?.totalCost;
+  const costLabel =
+    typeof sessionCost === "number" && Number.isFinite(sessionCost) && sessionCost > 0
+      ? sessionCost < 0.01
+        ? `$${sessionCost.toFixed(3)}`
+        : `$${sessionCost.toFixed(2)}`
+      : null;
+
   if (zen) {
     return (
       <div className="fixed inset-0 z-50 flex flex-col bg-zinc-950 text-zinc-100 overflow-hidden select-text">
@@ -7659,6 +7667,14 @@ function RowEditor({
             </div>
 
             <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+              {costLabel && (
+                <span
+                  title={`Total LLM cost for this OpenCode task ($${sessionCost!.toFixed(4)})`}
+                  className="inline-flex items-center rounded-lg border border-zinc-800 bg-zinc-900/80 px-2.5 py-1.5 font-mono text-[12px] tabular-nums text-zinc-300"
+                >
+                  {costLabel}
+                </span>
+              )}
               <DurationChips
                 t={t}
                 durations={durations}
@@ -8387,19 +8403,16 @@ function RowEditor({
                 >
                   ⋯
                 </button>
+                {costLabel && (
+                  <span
+                    title={`Total LLM cost for this OpenCode task ($${sessionCost!.toFixed(4)})`}
+                    className="inline-flex items-center rounded-md border border-zinc-800 bg-zinc-900/80 px-2 py-0.5 font-mono text-[11px] tabular-nums text-zinc-300"
+                  >
+                    {costLabel}
+                  </span>
+                )}
                 {dur}
                 {actions}
-                {onComplete && (
-                  <button
-                    type="button"
-                    onClick={onComplete}
-                    title="Mark task Done"
-                    aria-label="Done"
-                    className="inline-flex h-6 items-center justify-center rounded border border-zinc-800 bg-zinc-900 px-2 font-sans text-[11px] font-medium text-zinc-200 transition-colors hover:border-zinc-700 hover:bg-zinc-800 hover:text-white"
-                  >
-                    ✓ Done
-                  </button>
-                )}
                 {onToggleZen && (
                   <button
                     type="button"
@@ -8721,13 +8734,13 @@ function RowEditor({
                     ↓ Backlog
                   </button>
                 )}
-                {!stageMode && onComplete && (
+                {onComplete && (
                   <button
                     type="button"
                     onClick={onComplete}
-                    title="Done"
+                    title="Mark task Done"
                     aria-label="Done"
-                    className="inline-flex h-6.5 items-center justify-center rounded px-2 text-[11.5px] font-medium text-zinc-200 transition-colors hover:bg-zinc-900 hover:text-zinc-100"
+                    className="inline-flex h-6.5 items-center justify-center rounded border border-zinc-800 bg-zinc-900 px-2 text-[11.5px] font-medium text-zinc-200 transition-colors hover:border-zinc-700 hover:bg-zinc-800 hover:text-white"
                   >
                     ✓ Done
                   </button>
