@@ -1798,6 +1798,7 @@ export type SessionSummary = {
   filesChanged: SessionFileDiff[];
   totalAdditions: number;
   totalDeletions: number;
+  totalCost?: number;
   turns: SessionTurn[];
   updatedAt?: number;
 };
@@ -1879,6 +1880,7 @@ export async function fetchOpenCodeSessionSummary(
         text?: string;
         skill?: string;
         name?: string;
+        cost?: number;
         metadata?: { displayText?: string };
         error?: { message?: string };
         time?: { created?: number; completed?: number };
@@ -1922,6 +1924,8 @@ export async function fetchOpenCodeSessionSummary(
     let lastErrorText = "";
     let lastToolCall: string | undefined;
     let updatedAt = knownUpdatedAt;
+    let totalCost = 0;
+    let hasCost = false;
     const groupedTurns: SessionTurn[] = [];
     const allToolSteps: SessionToolStep[] = [];
     const fileDiffMap = new Map<string, SessionFileDiff>();
@@ -1929,6 +1933,10 @@ export async function fetchOpenCodeSessionSummary(
     // Walk chronologically from oldest to newest so turns, reasoning, tool steps & file diffs accumulate in order
     const chronological = [...msgs].reverse();
     for (const m of chronological) {
+      if (typeof m.cost === "number" && Number.isFinite(m.cost)) {
+        totalCost += m.cost;
+        hasCost = true;
+      }
       const msgTime = m.time?.completed ?? m.time?.created ?? 0;
       if (msgTime > updatedAt) updatedAt = msgTime;
 
@@ -2139,6 +2147,7 @@ export async function fetchOpenCodeSessionSummary(
       filesChanged,
       totalAdditions,
       totalDeletions,
+      ...(hasCost ? { totalCost } : {}),
       turns,
       updatedAt,
     };
