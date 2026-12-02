@@ -254,6 +254,25 @@ const pBar = (p: number) =>
 
 const shortRepo = (r?: string) => (r ? r.replace(/^vyond\//, "").replace(/^homelab\//, "") : "");
 
+function deriveTitleFromPrompt(prompt: string, maxLen = 60): string {
+  const firstLine =
+    prompt
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find(Boolean) ?? "";
+  const cleaned = firstLine
+    .replace(/^#{1,6}\s+/, "")
+    .replace(/^[-*•]\s+/, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return "Agent task";
+  if (cleaned.length <= maxLen) return cleaned;
+  const cut = cleaned.slice(0, maxLen);
+  const lastSpace = cut.lastIndexOf(" ");
+  const base = lastSpace >= Math.floor(maxLen * 0.5) ? cut.slice(0, lastSpace) : cut;
+  return `${base.trimEnd()}…`;
+}
+
 // mini NL parse: "Fix VPN 15m #Focus p1 ~devbox @eks-manifest // check ingress.yaml" -> content + duration + section + priority + server + repo + prompt
 // Todoist priority is inverted (4 = urgent), so p1..p4 maps to 4..1
 function parseAdd(
@@ -410,6 +429,7 @@ export default function App() {
           const p = prevMap.get(s.id);
           return (
             !p ||
+            p.title !== s.title ||
             p.status !== s.status ||
             p.modelKey !== s.modelKey ||
             p.form?.id !== s.form?.id ||
@@ -445,6 +465,39 @@ export default function App() {
       });
     }
   }, []);
+
+  const syncedAutoTitleIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    if (!token || ocSessions.length === 0 || tasks.length === 0) return;
+    const sessionById = new Map(ocSessions.map((sess) => [sess.id, sess]));
+    for (const t of tasks) {
+      if (t.id.startsWith("tmp-") || syncedAutoTitleIdsRef.current.has(t.id)) continue;
+      const meta = parseTaskDescription(t.description);
+      if (!meta.prompt || meta.sessions.length === 0) continue;
+      const autoPreview = deriveTitleFromPrompt(meta.prompt);
+      if (t.content !== autoPreview) continue;
+      const live = sessionById.get(meta.sessions[0]);
+      const genTitle = live?.title?.trim();
+      if (
+        !genTitle ||
+        genTitle === "Untitled session" ||
+        /^New session\b/i.test(genTitle) ||
+        genTitle === t.content
+      ) {
+        continue;
+      }
+      syncedAutoTitleIdsRef.current.add(t.id);
+      setTasks((prev) => prev.map((x) => (x.id === t.id ? { ...x, content: genTitle } : x)));
+      void mutate(token, {
+        path: `/tasks/${t.id}`,
+        method: "POST",
+        body: { content: genTitle },
+      }).catch(() => {
+        syncedAutoTitleIdsRef.current.delete(t.id);
+      });
+    }
+  }, [ocSessions, tasks, token]);
 
   const verifyDebounceRef = useRef<number | null>(null);
 
@@ -935,6 +988,7 @@ export default function App() {
       sessions?: string[];
       jira?: string;
       mode?: "save" | "drive" | "agent";
+      autoTitle?: boolean;
     },
   ) => {
     const p = parseAdd(raw, sections, ocConfig.servers, ocProjectsByServer);
@@ -980,7 +1034,7 @@ export default function App() {
               ? `[Jira: ${jiraKey}] ${prompt || p.content}`
               : prompt || p.content;
           const sid = await createAndPromptOpenCodeSession({
-            title: sessionTitle,
+            title: extra?.autoTitle ? undefined : sessionTitle,
             directory: resolveRepoDir(repo, serverId),
             promptText: initialPrompt,
             serverId,
@@ -2473,6 +2527,7 @@ type AddExtra = {
   sessions?: string[];
   jira?: string;
   mode?: "save" | "drive" | "agent";
+  autoTitle?: boolean;
 };
 
 function JiraPullStage({
@@ -4731,7 +4786,7 @@ function BacklogView({
               onAddProject={onAddProject}
               onRefreshProjects={onRefreshProjects}
               defaultServerId={defaultServerId}
-              placeholder="＋ Add to Backlog… (~server @repo // prompt or Tab)"
+              placeholder="＋ Add to Backlog… (~server @repo or prompt)"
               hotkey="n"
               sections={sections}
               onAdd={(raw, extra) => onAdd(raw, extra)}
@@ -8964,7 +9019,7 @@ function AddRow({
   const [open, setOpen] = useState(!!alwaysOpen);
   const [v, setV] = useState("");
   const [showDetails, setShowDetails] = useState(false);
-  const [promptText, setPromptText] = useState("");
+  const [titleOverride, setTitleOverride] = useState("");
   const initialTarget = defaultToLastWorkableTarget
     ? resolveLastWorkableTarget(ocServers, ocServerOnlineById, defaultServerId)
     : { server: defaultServerId, repo: "", model: "" };
@@ -8977,6 +9032,7 @@ function AddRow({
   const containerRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const promptRef = useRef<HTMLTextAreaElement>(null);
+  const titleOverrideRef = useRef<HTMLInputElement>(null);
   const userTouchedTargetRef = useRef(false);
 
   useEffect(() => {
@@ -9010,16 +9066,19 @@ function AddRow({
     return () => window.removeEventListener("keydown", h);
   }, [hotkey]);
 
-  useEffect(() => {
-    if (open) inputRef.current?.focus();
-  }, [open]);
-
   const parsed = parseAdd(v, sections, ocServers, ocProjectsByServer);
   const effectiveServerId =
     parsed.server ||
     (pickedServerId === "none"
       ? ""
-      : pickedServerId || (parsed.repo || parsed.prompt || promptText.trim() ? defaultServerId : ""));
+      : pickedServerId || (parsed.repo || parsed.prompt ? defaultServerId : ""));
+  const isAgentComposer = Boolean(effectiveServerId) && !inline;
+
+  useEffect(() => {
+    if (!open) return;
+    if (isAgentComposer) promptRef.current?.focus();
+    else inputRef.current?.focus();
+  }, [open, isAgentComposer]);
   const activeSrvObj =
     ocServers.find((s) => s.id === (effectiveServerId || defaultServerId)) ?? ocServers[0];
   const discoveredProjects = ocProjectsByServer?.[effectiveServerId || defaultServerId] ?? [];
@@ -9062,16 +9121,16 @@ function AddRow({
 
   const closeComposer = () => {
     setV("");
-    setPromptText("");
+    setTitleOverride("");
     setShowDetails(false);
     setShowCustomFolder(false);
     if (!alwaysOpen) setOpen(false);
   };
 
   const submit = (mode: "save" | "drive" | "agent" = "save") => {
-    const raw = v.trim();
-    if (!raw) return;
-    const combinedPrompt = [parsed.prompt, promptText.trim()].filter(Boolean).join("\n");
+    const trimmedInput = v.trim();
+    if (!trimmedInput) return;
+    const customTitle = titleOverride.trim();
     const agentMode = mode === "agent";
     const serverToUse =
       effectiveServerId || (agentMode ? defaultServerId : undefined);
@@ -9083,15 +9142,32 @@ function AddRow({
         model: pickedModel || undefined,
       });
     }
-    onAdd(raw, {
+    let rawForAdd = trimmedInput;
+    let promptForAdd = parsed.prompt;
+    let autoTitle = false;
+    if (isAgentComposer) {
+      if (customTitle) {
+        rawForAdd = customTitle;
+        promptForAdd = trimmedInput;
+      } else if (parsed.prompt && !/^https?:\/\//i.test(trimmedInput) && parsed.content) {
+        rawForAdd = parsed.content;
+        promptForAdd = parsed.prompt;
+      } else {
+        rawForAdd = deriveTitleFromPrompt(trimmedInput);
+        promptForAdd = trimmedInput;
+        autoTitle = true;
+      }
+    }
+    onAdd(rawForAdd, {
       repo: effectiveRepo || undefined,
       server: serverToUse || undefined,
       model: modelToUse,
-      prompt: combinedPrompt || undefined,
+      prompt: promptForAdd || undefined,
       mode,
+      autoTitle,
     });
     setV("");
-    setPromptText("");
+    setTitleOverride("");
     userTouchedTargetRef.current = false;
     if (defaultToLastWorkableTarget) {
       const next = resolveLastWorkableTarget(ocServers, ocServerOnlineById, defaultServerId);
@@ -9140,7 +9216,7 @@ function AddRow({
           !showDetails &&
           !showCustomFolder &&
           !v.trim() &&
-          !promptText.trim() &&
+          !titleOverride.trim() &&
           !e.currentTarget.contains(e.relatedTarget as Node | null)
         ) {
           setOpen(false);
@@ -9152,35 +9228,54 @@ function AddRow({
           : "mt-1.5 overflow-hidden rounded-lg border border-zinc-700/80 bg-zinc-900/90 shadow-lg shadow-black/40 transition-colors focus-within:border-zinc-600"
       }
     >
-      {/* Row 1: Task Title Input */}
-      <div className={`flex items-center gap-1.5 ${inline ? "" : "px-3 pt-2.5 pb-2"}`}>
-        <input
-          ref={inputRef}
-          className={
-            inline
-              ? input
-              : "min-w-0 flex-1 bg-transparent text-[13.5px] font-medium text-zinc-100 outline-none placeholder:font-normal placeholder:text-zinc-500"
-          }
-          placeholder={placeholder}
-          value={v}
-          onChange={(e) => setV(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Tab" && !e.shiftKey && !inline && !showDetails) {
-              e.preventDefault();
-              setShowDetails(true);
-              setTimeout(() => promptRef.current?.focus(), 20);
-            } else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-              e.preventDefault();
-              submit(disableAgentAction ? "save" : "agent");
-            } else if (e.key === "Enter") {
-              e.preventDefault();
-              submit("save");
-            } else if (e.key === "Escape") {
-              e.preventDefault();
-              closeComposer();
+      {/* Row 1: Prompt-first input for Agent targets, Task Title for Human */}
+      <div className={`flex items-start gap-1.5 ${inline ? "" : "px-3 pt-2.5 pb-2"}`}>
+        {isAgentComposer ? (
+          <textarea
+            ref={promptRef}
+            rows={2}
+            className="min-w-0 flex-1 resize-y bg-transparent text-[13px] leading-relaxed text-zinc-100 outline-none placeholder:text-zinc-500"
+            placeholder={`Prompt for ${targetLabel}… (title auto-generated)`}
+            value={v}
+            onChange={(e) => setV(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                e.preventDefault();
+                submit(disableAgentAction ? "save" : "agent");
+              } else if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                submit("save");
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                closeComposer();
+              }
+            }}
+          />
+        ) : (
+          <input
+            ref={inputRef}
+            className={
+              inline
+                ? input
+                : "min-w-0 flex-1 bg-transparent text-[13.5px] font-medium text-zinc-100 outline-none placeholder:font-normal placeholder:text-zinc-500"
             }
-          }}
-        />
+            placeholder={placeholder}
+            value={v}
+            onChange={(e) => setV(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                e.preventDefault();
+                submit(disableAgentAction ? "save" : "agent");
+              } else if (e.key === "Enter") {
+                e.preventDefault();
+                submit("save");
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                closeComposer();
+              }
+            }}
+          />
+        )}
         {!inline && !alwaysOpen && (
           <button
             type="button"
@@ -9300,18 +9395,20 @@ function AddRow({
               </button>
             )}
 
-            <button
-              type="button"
-              onClick={() => setShowDetails((s) => !s)}
-              className={`shrink-0 rounded border px-2 py-1 font-mono text-[10.5px] transition-colors ${
-                showDetails || promptText.trim() || pickedModel
-                  ? "border-zinc-700 bg-zinc-800 text-zinc-200"
-                  : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
-              }`}
-              title="Toggle model & prompt (Tab)"
-            >
-              {showDetails ? "Less" : "Prompt ▾"}
-            </button>
+            {effectiveServerId && (
+              <button
+                type="button"
+                onClick={() => setShowDetails((s) => !s)}
+                className={`shrink-0 rounded border px-2 py-1 font-mono text-[10.5px] transition-colors ${
+                  showDetails || titleOverride.trim() || pickedModel
+                    ? "border-zinc-700 bg-zinc-800 text-zinc-200"
+                    : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+                }`}
+                title="Toggle model & optional title"
+              >
+                {showDetails ? "Less" : "Options ▾"}
+              </button>
+            )}
           </div>
 
           {showCustomFolder && (
@@ -9348,54 +9445,57 @@ function AddRow({
             </div>
           )}
 
-          {/* Optional Model & Prompt Section */}
-          {showDetails && (
+          {/* Optional Model & Custom Title Override */}
+          {showDetails && effectiveServerId && (
             <div className="space-y-2 pt-0.5">
-              {effectiveServerId && (
-                <div className="flex items-center gap-2">
-                  <span className="shrink-0 font-mono text-[10.5px] text-zinc-500">Model</span>
-                  <select
-                    aria-label="OpenCode model"
-                    value={pickedModel}
-                    onChange={(e) => {
-                      userTouchedTargetRef.current = true;
-                      setPickedModel(e.target.value);
-                    }}
-                    className="min-w-0 flex-1 truncate rounded border border-zinc-800 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-200 outline-none transition-colors hover:border-zinc-700 focus:border-orange-500/70"
-                  >
-                    <option value="">
-                      {effectiveDefaultModel
-                        ? `Default (${shortModelLabel(effectiveDefaultModel, serverModels)})`
-                        : defaultModelObj
-                          ? `Default (${defaultModelObj.name})`
-                          : "Default model"}
+              <div className="flex items-center gap-2">
+                <span className="w-11 shrink-0 font-mono text-[10.5px] text-zinc-500">Model</span>
+                <select
+                  aria-label="OpenCode model"
+                  value={pickedModel}
+                  onChange={(e) => {
+                    userTouchedTargetRef.current = true;
+                    setPickedModel(e.target.value);
+                  }}
+                  className="min-w-0 flex-1 truncate rounded border border-zinc-800 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-200 outline-none transition-colors hover:border-zinc-700 focus:border-orange-500/70"
+                >
+                  <option value="">
+                    {effectiveDefaultModel
+                      ? `Default (${shortModelLabel(effectiveDefaultModel, serverModels)})`
+                      : defaultModelObj
+                        ? `Default (${defaultModelObj.name})`
+                        : "Default model"}
+                  </option>
+                  {serverModels.map((m) => (
+                    <option key={m.key} value={m.key}>
+                      {m.name} ({m.providerID})
                     </option>
-                    {serverModels.map((m) => (
-                      <option key={m.key} value={m.key}>
-                        {m.name} ({m.providerID})
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              )}
-
-              <textarea
-                ref={promptRef}
-                rows={2}
-                value={promptText}
-                onChange={(e) => setPromptText(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-                    e.preventDefault();
-                    submit(disableAgentAction ? "save" : "agent");
-                  } else if (e.key === "Escape") {
-                    e.preventDefault();
-                    closeComposer();
-                  }
-                }}
-                placeholder={`Agent prompt for ${targetLabel}…`}
-                className="w-full resize-none rounded border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-[12.5px] leading-relaxed text-zinc-200 outline-none placeholder:text-zinc-600 focus:border-zinc-700"
-              />
+                  ))}
+                </select>
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="w-11 shrink-0 font-mono text-[10.5px] text-zinc-500">Title</span>
+                <input
+                  ref={titleOverrideRef}
+                  type="text"
+                  value={titleOverride}
+                  onChange={(e) => setTitleOverride(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                      e.preventDefault();
+                      submit(disableAgentAction ? "save" : "agent");
+                    } else if (e.key === "Enter") {
+                      e.preventDefault();
+                      submit("save");
+                    } else if (e.key === "Escape") {
+                      e.preventDefault();
+                      closeComposer();
+                    }
+                  }}
+                  placeholder="Optional — auto-generated from prompt"
+                  className="min-w-0 flex-1 rounded border border-zinc-800 bg-zinc-950 px-2 py-1 text-[11.5px] text-zinc-200 outline-none placeholder:text-zinc-600 focus:border-zinc-700"
+                />
+              </div>
             </div>
           )}
         </div>

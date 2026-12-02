@@ -1442,7 +1442,7 @@ export async function fetchOpenCodeSnapshot(): Promise<{
 }
 
 export async function createAndPromptOpenCodeSession(opts: {
-  title: string;
+  title?: string;
   directory: string;
   promptText: string;
   serverId?: string;
@@ -1457,11 +1457,12 @@ export async function createAndPromptOpenCodeSession(opts: {
   const effectiveModelKey =
     opts.modelKey || srv.defaultModel || cfg.defaultModel || discoveredDefaultModel;
   const modelRef = parseModelKey(effectiveModelKey);
+  const cleanTitle = opts.title?.trim();
   const createRes = await fetch(`${base}/session`, {
     method: "POST",
     headers: buildServerHeaders(srv, true),
     body: JSON.stringify({
-      title: opts.title,
+      ...(cleanTitle ? { title: cleanTitle } : {}),
       location: { directory: opts.directory },
       ...(modelRef ? { model: modelRef } : {}),
     }),
