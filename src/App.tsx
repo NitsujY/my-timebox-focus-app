@@ -1074,7 +1074,7 @@ export default function App() {
               : prompt || p.content;
           const sid = await createAndPromptOpenCodeSession({
             title: extra?.autoTitle ? undefined : sessionTitle,
-            directory: resolveRepoDir(repo, serverId),
+            directory: resolveRepoDir(repo, serverId, ocProjectsByServer[serverId] ?? []),
             promptText: initialPrompt,
             serverId,
             modelKey: model || undefined,
@@ -1399,7 +1399,7 @@ export default function App() {
               : rawPromptText;
           sid = await createAndPromptOpenCodeSession({
             title: sessionTitle,
-            directory: resolveRepoDir(repoLabel, serverId),
+            directory: resolveRepoDir(repoLabel, serverId, ocProjectsByServer[serverId] ?? []),
             promptText: initialPromptText,
             serverId,
             modelKey: modelKey || undefined,
@@ -1471,7 +1471,7 @@ export default function App() {
                   : rawPromptText;
               sid = await createAndPromptOpenCodeSession({
                 title: sessionTitle,
-                directory: resolveRepoDir(repoLabel, serverId),
+                directory: resolveRepoDir(repoLabel, serverId, ocProjectsByServer[serverId] ?? []),
                 promptText: initialPromptText,
                 serverId,
                 modelKey: modelKey || undefined,
@@ -6905,7 +6905,7 @@ function RowEditor({
   useEffect(() => {
     if (!server) return;
     let cancelled = false;
-    const repoDir = repo ? resolveRepoDir(repo, server) : undefined;
+    const repoDir = repo ? resolveRepoDir(repo, server, discoveredProjects) : undefined;
     void fetchSlashItemsForServer(server, repoDir).then((items) => {
       if (!cancelled) setSlashItems(items);
     });
