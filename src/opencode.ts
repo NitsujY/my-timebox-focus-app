@@ -755,20 +755,19 @@ export function resolveRepoDir(
     return `${srvRoot.replace(/\/+$/, "")}/${repoToken.slice(2)}`;
   }
   const clean = repoToken.replace(/^@/, "").toLowerCase();
-  const srvRepos = mergeRepos(getServerRepos(srv.id), extraRepos);
+  const cachedDiscovered = serverProjectsCache.get(srv.id)?.projects ?? [];
+  const srvRepos = mergeRepos(
+    getServerRepos(srv.id),
+    mergeRepos(extraRepos, cachedDiscovered),
+  );
+  const matches = (r: OpenCodeRepo) =>
+    r.label.toLowerCase() === clean ||
+    r.label.toLowerCase().endsWith(`/${clean}`) ||
+    r.dir.toLowerCase().endsWith(`/${clean}`);
+  const candidates = [...srvRepos.filter(matches), ...KNOWN_REPOS.filter(matches)];
   const hit =
-    srvRepos.find(
-      (r) =>
-        r.label.toLowerCase() === clean ||
-        r.label.toLowerCase().endsWith(`/${clean}`) ||
-        r.dir.toLowerCase().endsWith(`/${clean}`),
-    ) ??
-    KNOWN_REPOS.find(
-      (r) =>
-        r.label.toLowerCase() === clean ||
-        r.label.toLowerCase().endsWith(`/${clean}`) ||
-        r.dir.toLowerCase().endsWith(`/${clean}`),
-    );
+    candidates.find((r) => r.dir.includes("/Develop/")) ??
+    candidates[0];
   if (hit) {
     if (srvRoot !== DEFAULT_WORKSPACE_DIR && hit.dir.startsWith(DEFAULT_WORKSPACE_DIR)) {
       return hit.dir.replace(DEFAULT_WORKSPACE_DIR, srvRoot.replace(/\/+$/, ""));
@@ -1110,14 +1109,20 @@ export async function fetchServerProjects(
 
     const defaultWorkspace = srv.defaultDir?.trim() || DEFAULT_WORKSPACE_DIR;
     const repos: OpenCodeRepo[] = [];
+    const byLabel = new Map<string, { repo: OpenCodeRepo; score: number }>();
     for (const p of list) {
       if (!p || typeof p.canonical !== "string") continue;
       const dir = p.canonical.replace(/\/+$/, "");
       if (!dir || dir === "/tmp" || dir.startsWith("/private/var")) continue;
       const label = pathToRepoLabel(dir, defaultWorkspace);
-      if (!repos.some((r) => r.dir === dir)) {
-        repos.push({ label, dir });
+      const score = (dir.includes("/Develop/") ? 2 : 0) + (p.vcs ? 1 : 0);
+      const prev = byLabel.get(label);
+      if (!prev || score > prev.score) {
+        byLabel.set(label, { repo: { label, dir }, score });
       }
+    }
+    for (const entry of byLabel.values()) {
+      repos.push(entry.repo);
     }
     repos.sort((a, b) => a.label.localeCompare(b.label));
     serverProjectsCache.set(srv.id, { fetchedAt: Date.now(), projects: repos });
@@ -1474,7 +1479,15 @@ export async function createAndPromptOpenCodeSession(opts: {
   opts.onSessionCreated?.(sessionID);
 
   if (opts.promptText.trim()) {
-    await sendOpenCodePrompt(sessionID, opts.promptText.trim(), srv.id);
+    try {
+      await sendOpenCodePrompt(sessionID, opts.promptText.trim(), srv.id);
+    } catch (err) {
+      await fetch(`${base}/session/${sessionID}`, {
+        method: "DELETE",
+        headers: buildServerHeaders(srv),
+      }).catch(() => {});
+      throw err;
+    }
   }
   return sessionID;
 }
