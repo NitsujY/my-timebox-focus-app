@@ -1461,6 +1461,7 @@ export async function createAndPromptOpenCodeSession(opts: {
   const createRes = await fetch(`${base}/session`, {
     method: "POST",
     headers: buildServerHeaders(srv, true),
+    signal: AbortSignal.timeout(15000),
     body: JSON.stringify({
       ...(cleanTitle ? { title: cleanTitle } : {}),
       location: { directory: opts.directory },

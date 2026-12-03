@@ -989,10 +989,27 @@ export default function App() {
       jira?: string;
       mode?: "save" | "drive" | "agent";
       autoTitle?: boolean;
+      skipParse?: boolean;
     },
   ) => {
-    const p = parseAdd(raw, sections, ocConfig.servers, ocProjectsByServer);
-    if (!p.content) return;
+    const p = extra?.skipParse
+      ? {
+          content: raw.trim(),
+          duration: undefined,
+          priority: undefined,
+          sectionName: undefined,
+          server: undefined,
+          repo: undefined,
+          prompt: undefined,
+        }
+      : parseAdd(raw, sections, ocConfig.servers, ocProjectsByServer);
+    if (!p.content) {
+      if (extra?.prompt) {
+        p.content = deriveTitleFromPrompt(extra.prompt);
+      } else {
+        return;
+      }
+    }
     const sectionId = (p.sectionName && sections[p.sectionName.toLowerCase()]) || fallbackSection;
     const repo = extra?.repo || p.repo || "";
     const jiraKey = (extra?.jira || extractJiraKey(p.content) || "").toUpperCase();
@@ -1018,6 +1035,28 @@ export default function App() {
     const prompt = extra?.prompt || p.prompt || "";
     const note = extra?.note || "";
     const linkedSessions = extra?.sessions ? [...extra.sessions] : [];
+
+    const initialDescription = formatTaskDescription({
+      note,
+      prompt,
+      repo,
+      server: serverId,
+      model: model || undefined,
+      sessions: linkedSessions,
+      queued: false,
+      jira: jiraKey || undefined,
+    });
+    const tmp: Task = {
+      id: `tmp-${Date.now()}`,
+      content: p.content,
+      description: initialDescription || null,
+      priority: p.priority ?? 1,
+      section_id: sectionId ?? null,
+      duration: p.duration != null ? { amount: p.duration, unit: "minute" } : undefined,
+      added_at: new Date().toISOString(),
+    };
+    setTasks((ts) => [...ts, tmp]);
+    if (extra?.mode === "drive") setDrivingTaskId(tmp.id);
 
     // If launching OpenCode agent immediately on task creation (or queueing if target server is offline)
     let queuedForAgent = false;
@@ -1078,6 +1117,12 @@ export default function App() {
       queued: queuedForAgent,
       jira: jiraKey || undefined,
     });
+    if ((description || null) !== tmp.description) {
+      tmp.description = description || null;
+      setTasks((ts) =>
+        ts.map((x) => (x.id === tmp.id ? { ...x, description: description || null } : x)),
+      );
+    }
 
     const body = (withDur: boolean) => ({
       content: p.content,
@@ -1087,17 +1132,6 @@ export default function App() {
       ...(withDur && p.duration != null ? { duration: p.duration, duration_unit: "minute" } : {}),
       ...(p.priority ? { priority: p.priority } : {}),
     });
-    const tmp: Task = {
-      id: `tmp-${Date.now()}`,
-      content: p.content,
-      description: description || null,
-      priority: p.priority ?? 1,
-      section_id: sectionId ?? null,
-      duration: p.duration != null ? { amount: p.duration, unit: "minute" } : undefined,
-      added_at: new Date().toISOString(),
-    };
-    setTasks((ts) => [...ts, tmp]);
-    if (extra?.mode === "drive") setDrivingTaskId(tmp.id);
 
     // swap the optimistic tmp id for the real one, preserving any local edits / session links added while in-flight
     const swap = (created: unknown) => {
@@ -2528,6 +2562,7 @@ type AddExtra = {
   jira?: string;
   mode?: "save" | "drive" | "agent";
   autoTitle?: boolean;
+  skipParse?: boolean;
 };
 
 function JiraPullStage({
@@ -9191,10 +9226,12 @@ function AddRow({
     let rawForAdd = trimmedInput;
     let promptForAdd = parsed.prompt;
     let autoTitle = false;
+    let skipParse = false;
     if (isAgentComposer) {
       if (customTitle) {
         rawForAdd = customTitle;
         promptForAdd = trimmedInput;
+        skipParse = true;
       } else if (parsed.prompt && !/^https?:\/\//i.test(trimmedInput) && parsed.content) {
         rawForAdd = parsed.content;
         promptForAdd = parsed.prompt;
@@ -9202,6 +9239,7 @@ function AddRow({
         rawForAdd = deriveTitleFromPrompt(trimmedInput);
         promptForAdd = trimmedInput;
         autoTitle = true;
+        skipParse = true;
       }
     }
     onAdd(rawForAdd, {
@@ -9211,6 +9249,7 @@ function AddRow({
       prompt: promptForAdd || undefined,
       mode,
       autoTitle,
+      skipParse,
     });
     setV("");
     setTitleOverride("");
