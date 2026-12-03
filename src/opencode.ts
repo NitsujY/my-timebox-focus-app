@@ -38,6 +38,8 @@ export type OpenCodeConfig = {
   defaultServerId: string;
   /** Global preferred default model when no task/server model is set */
   defaultModel?: string;
+  /** Favorite model keys (`providerID/id`) shown first in model selectors */
+  favoriteModels?: string[];
   /** Configured execution servers (local laptop, remote devboxes, homelab, etc.) */
   servers: OpenCodeServer[];
 };
@@ -114,6 +116,7 @@ export const DEFAULT_OC_CONFIG: OpenCodeConfig = {
   autoRunQueued: true,
   defaultServerId: "local",
   defaultModel: "",
+  favoriteModels: [],
   servers: DEFAULT_SERVERS,
 };
 
@@ -145,6 +148,9 @@ export function loadOpenCodeConfig(): OpenCodeConfig {
           autoRunQueued: parsedExisting.autoRunQueued ?? true,
           defaultServerId: parsedExisting.defaultServerId ?? "local",
           defaultModel: parsedExisting.defaultModel ?? "",
+          favoriteModels: Array.isArray(parsedExisting.favoriteModels)
+            ? parsedExisting.favoriteModels.filter((x): x is string => typeof x === "string")
+            : [],
           servers: list,
         });
         params.delete("oc_pass");
@@ -207,6 +213,9 @@ export function loadOpenCodeConfig(): OpenCodeConfig {
       autoRunQueued: parsed.autoRunQueued ?? true,
       defaultServerId,
       defaultModel: parsed.defaultModel ?? "",
+      favoriteModels: Array.isArray(parsed.favoriteModels)
+        ? parsed.favoriteModels.filter((x): x is string => typeof x === "string")
+        : [],
       servers,
     };
   } catch {

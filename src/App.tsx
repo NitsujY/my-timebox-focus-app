@@ -423,20 +423,35 @@ export default function App() {
     });
     if (snap.connected) {
       setOcSessions((prev) => {
-        if (prev.length !== snap.sessions.length) return snap.sessions;
-        const prevMap = new Map(prev.map((s) => [s.id, s]));
-        const changed = snap.sessions.some((s) => {
-          const p = prevMap.get(s.id);
-          return (
-            !p ||
-            p.title !== s.title ||
-            p.status !== s.status ||
-            p.modelKey !== s.modelKey ||
-            p.form?.id !== s.form?.id ||
-            p.permission?.id !== s.permission?.id
-          );
-        });
-        return changed ? snap.sessions : prev;
+        const merged: OpenCodeLiveSession[] = [];
+        const seenIds = new Set<string>();
+        for (const sess of snap.sessions) {
+          merged.push(sess);
+          seenIds.add(sess.id);
+        }
+        // Preserve previous sessions for enabled servers that transiently failed this poll
+        for (const sess of prev) {
+          if (snap.serverOnlineById[sess.serverId] === false && !seenIds.has(sess.id)) {
+            merged.push(sess);
+            seenIds.add(sess.id);
+          }
+        }
+        if (prev.length === merged.length) {
+          const prevMap = new Map(prev.map((sess) => [sess.id, sess]));
+          const changed = merged.some((sess) => {
+            const prevSess = prevMap.get(sess.id);
+            return (
+              !prevSess ||
+              prevSess.title !== sess.title ||
+              prevSess.status !== sess.status ||
+              prevSess.modelKey !== sess.modelKey ||
+              prevSess.form?.id !== sess.form?.id ||
+              prevSess.permission?.id !== sess.permission?.id
+            );
+          });
+          if (!changed) return prev;
+        }
+        return merged;
       });
       setOcModelsByServer((prev) => {
         const srvKeys = Object.keys(snap.modelsByServer);
@@ -2276,6 +2291,7 @@ export default function App() {
             ocServerOnlineById={ocServerOnlineById}
             ocVerifyById={ocVerifyById}
             ocModelsByServer={ocModelsByServer}
+            favoriteModels={ocConfig.favoriteModels}
             ocProjectsByServer={ocProjectsByServer}
             onAddProject={addProjectToServer}
             onRefreshProjects={refreshProjectsForServer}
@@ -2343,6 +2359,7 @@ export default function App() {
             ocServerOnlineById={ocServerOnlineById}
             ocVerifyById={ocVerifyById}
             ocModelsByServer={ocModelsByServer}
+            favoriteModels={ocConfig.favoriteModels}
             ocProjectsByServer={ocProjectsByServer}
             onAddProject={addProjectToServer}
             onRefreshProjects={refreshProjectsForServer}
@@ -2526,6 +2543,88 @@ const TRIAGE_UI: Record<
     labelCls: "text-zinc-500",
   },
 };
+
+function ModelSelect({
+  value,
+  onChange,
+  models,
+  favoriteModels = [],
+  defaultLabel,
+  ariaLabel = "OpenCode model",
+  title,
+  className = "",
+  wrapperClassName = "inline-flex items-center gap-1 min-w-0",
+}: {
+  value: string;
+  onChange: (val: string) => void;
+  models: OpenCodeModelOption[];
+  favoriteModels?: string[];
+  defaultLabel: string;
+  ariaLabel?: string;
+  title?: string;
+  className?: string;
+  wrapperClassName?: string;
+}) {
+  const [showAll, setShowAll] = useState(false);
+  const favSet = useMemo(() => new Set(favoriteModels), [favoriteModels]);
+  const favModels = useMemo(() => models.filter((m) => favSet.has(m.key)), [models, favSet]);
+  const hasFavFilter = favModels.length > 0;
+  const visibleModels = hasFavFilter && !showAll ? favModels : models;
+
+  return (
+    <span className={wrapperClassName}>
+      <select
+        aria-label={ariaLabel}
+        title={title}
+        value={value}
+        onChange={(e) => {
+          const v = e.target.value;
+          if (v === "__expand_all__") {
+            setShowAll(true);
+            return;
+          }
+          if (v === "__collapse_favs__") {
+            setShowAll(false);
+            return;
+          }
+          onChange(v);
+        }}
+        className={className}
+      >
+        <option value="">{defaultLabel}</option>
+        {value && !visibleModels.some((m) => m.key === value) && (
+          <option value={value}>{shortModelLabel(value, models)}</option>
+        )}
+        {visibleModels.map((m) => (
+          <option key={m.key} value={m.key}>
+            {hasFavFilter && showAll && favSet.has(m.key) ? "★ " : ""}
+            {m.name} ({m.providerID}){m.isDefault ? " [node default]" : ""}
+          </option>
+        ))}
+        {hasFavFilter && !showAll && models.length > favModels.length && (
+          <option value="__expand_all__">＋ Show all models ({models.length})…</option>
+        )}
+        {hasFavFilter && showAll && (
+          <option value="__collapse_favs__">★ Favorites only ({favModels.length})</option>
+        )}
+      </select>
+      {hasFavFilter && models.length > favModels.length && (
+        <button
+          type="button"
+          onClick={() => setShowAll((prev) => !prev)}
+          title={
+            showAll
+              ? `Show only ${favModels.length} favorite model(s)`
+              : `Expand to all ${models.length} models`
+          }
+          className="shrink-0 rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+        >
+          {showAll ? `★ ${favModels.length}` : `All (${models.length})`}
+        </button>
+      )}
+    </span>
+  );
+}
 
 function resolveTaskTriage(
   t: Task,
@@ -3084,6 +3183,7 @@ function FocusView({
   ocServerOnlineById,
   ocVerifyById,
   ocModelsByServer,
+  favoriteModels = [],
   ocProjectsByServer,
   onAddProject,
   onRefreshProjects,
@@ -3134,6 +3234,7 @@ function FocusView({
   ocServerOnlineById: Record<string, boolean>;
   ocVerifyById?: Record<string, OpenCodeVerifyResult>;
   ocModelsByServer: Record<string, OpenCodeModelOption[]>;
+  favoriteModels?: string[];
   ocProjectsByServer?: Record<string, OpenCodeRepo[]>;
   onAddProject?: (serverId: string, label: string, dir: string) => void;
   onRefreshProjects?: (serverId: string) => Promise<unknown>;
@@ -3945,6 +4046,7 @@ function FocusView({
                 ocServers={ocServers}
                 ocServerOnlineById={ocServerOnlineById}
                 ocModelsByServer={ocModelsByServer}
+                favoriteModels={favoriteModels}
                 ocProjectsByServer={ocProjectsByServer}
                 onAddProject={onAddProject}
                 onRefreshProjects={onRefreshProjects}
@@ -3964,6 +4066,7 @@ function FocusView({
                 ocServers={ocServers}
                 ocServerOnlineById={ocServerOnlineById}
                 ocModelsByServer={ocModelsByServer}
+                favoriteModels={favoriteModels}
                 ocProjectsByServer={ocProjectsByServer}
                 onAddProject={onAddProject}
                 onRefreshProjects={onRefreshProjects}
@@ -4122,6 +4225,7 @@ function FocusView({
                 ocVerifyById={ocVerifyById}
                 onOpenOcSettings={onOpenOcSettings}
                 ocModelsByServer={ocModelsByServer}
+                favoriteModels={favoriteModels}
                 ocProjectsByServer={ocProjectsByServer}
                 onAddProject={onAddProject}
                 onRefreshProjects={onRefreshProjects}
@@ -4224,6 +4328,7 @@ function BacklogView({
   ocServerOnlineById,
   ocVerifyById,
   ocModelsByServer,
+  favoriteModels = [],
   ocProjectsByServer,
   onAddProject,
   onRefreshProjects,
@@ -4262,6 +4367,7 @@ function BacklogView({
   ocServerOnlineById: Record<string, boolean>;
   ocVerifyById?: Record<string, OpenCodeVerifyResult>;
   ocModelsByServer: Record<string, OpenCodeModelOption[]>;
+  favoriteModels?: string[];
   ocProjectsByServer?: Record<string, OpenCodeRepo[]>;
   onAddProject?: (serverId: string, label: string, dir: string) => void;
   onRefreshProjects?: (serverId: string) => Promise<unknown>;
@@ -4817,6 +4923,7 @@ function BacklogView({
               ocServers={ocServers}
               ocServerOnlineById={ocServerOnlineById}
               ocModelsByServer={ocModelsByServer}
+              favoriteModels={favoriteModels}
               ocProjectsByServer={ocProjectsByServer}
               onAddProject={onAddProject}
               onRefreshProjects={onRefreshProjects}
@@ -4942,6 +5049,7 @@ function BacklogView({
                 ocVerifyById={ocVerifyById}
                 onOpenOcSettings={onOpenOcSettings}
                 ocModelsByServer={ocModelsByServer}
+                favoriteModels={favoriteModels}
                 ocProjectsByServer={ocProjectsByServer}
                 onAddProject={onAddProject}
                 onRefreshProjects={onRefreshProjects}
@@ -5747,6 +5855,7 @@ function TaskRow({
   ocVerifyById = {},
   onOpenOcSettings,
   ocModelsByServer = {},
+  favoriteModels = [],
   ocProjectsByServer = {},
   onAddProject,
   onRefreshProjects,
@@ -5795,6 +5904,7 @@ function TaskRow({
   ocVerifyById?: Record<string, OpenCodeVerifyResult>;
   onOpenOcSettings?: () => void;
   ocModelsByServer?: Record<string, OpenCodeModelOption[]>;
+  favoriteModels?: string[];
   ocProjectsByServer?: Record<string, OpenCodeRepo[]>;
   onAddProject?: (serverId: string, label: string, dir: string) => void;
   onRefreshProjects?: (serverId: string) => Promise<unknown>;
@@ -6177,6 +6287,7 @@ function TaskRow({
           ocVerifyById={ocVerifyById}
           onOpenOcSettings={onOpenOcSettings}
           ocModelsByServer={ocModelsByServer}
+          favoriteModels={favoriteModels}
           ocProjectsByServer={ocProjectsByServer}
           onAddProject={onAddProject}
           onRefreshProjects={onRefreshProjects}
@@ -6607,6 +6718,7 @@ function RowEditor({
   ocVerifyById = {},
   onOpenOcSettings,
   ocModelsByServer = {},
+  favoriteModels = [],
   ocProjectsByServer = {},
   onAddProject,
   onRefreshProjects,
@@ -6646,6 +6758,7 @@ function RowEditor({
   ocVerifyById?: Record<string, OpenCodeVerifyResult>;
   onOpenOcSettings?: () => void;
   ocModelsByServer?: Record<string, OpenCodeModelOption[]>;
+  favoriteModels?: string[];
   ocProjectsByServer?: Record<string, OpenCodeRepo[]>;
   onAddProject?: (serverId: string, label: string, dir: string) => void;
   onRefreshProjects?: (serverId: string) => Promise<unknown>;
@@ -7447,29 +7560,22 @@ function RowEditor({
   );
 
   const modelSelectEl = (
-    <select
-      aria-label="OpenCode model"
+    <ModelSelect
+      ariaLabel="OpenCode model"
       title="Select OpenCode model for this task"
       value={model}
-      onChange={(e) => handleModelChange(e.target.value)}
-      className="max-w-52 truncate rounded border border-zinc-800 bg-zinc-950 px-2 py-0.5 font-mono text-[11px] text-zinc-200 outline-none hover:border-zinc-700"
-    >
-      <option value="">
-        {effectiveDefaultModel
+      onChange={handleModelChange}
+      models={serverModels}
+      favoriteModels={favoriteModels}
+      defaultLabel={
+        effectiveDefaultModel
           ? `Default (${shortModelLabel(effectiveDefaultModel, serverModels)})`
           : defaultModelObj
             ? `Default (${defaultModelObj.name})`
-            : "Default model"}
-      </option>
-      {model && !serverModels.some((m) => m.key === model) && (
-        <option value={model}>{shortModelLabel(model)}</option>
-      )}
-      {serverModels.map((m) => (
-        <option key={m.key} value={m.key}>
-          {m.name} ({m.providerID})
-        </option>
-      ))}
-    </select>
+            : "Default model"
+      }
+      className="max-w-52 truncate rounded border border-zinc-800 bg-zinc-950 px-2 py-0.5 font-mono text-[11px] text-zinc-200 outline-none hover:border-zinc-700"
+    />
   );
 
   const currentProject = projects?.find((p) => p.id === t.project_id);
@@ -9072,6 +9178,7 @@ function AddRow({
   ocServers = [],
   ocServerOnlineById = {},
   ocModelsByServer = {},
+  favoriteModels = [],
   ocProjectsByServer = {},
   onAddProject,
   onRefreshProjects,
@@ -9090,6 +9197,7 @@ function AddRow({
   ocServers?: OpenCodeServer[];
   ocServerOnlineById?: Record<string, boolean>;
   ocModelsByServer?: Record<string, OpenCodeModelOption[]>;
+  favoriteModels?: string[];
   ocProjectsByServer?: Record<string, OpenCodeRepo[]>;
   onAddProject?: (serverId: string, label: string, dir: string) => void;
   onRefreshProjects?: (serverId: string) => Promise<unknown>;
@@ -9535,28 +9643,25 @@ function AddRow({
             <div className="space-y-2 pt-0.5">
               <div className="flex items-center gap-2">
                 <span className="w-11 shrink-0 font-mono text-[10.5px] text-zinc-500">Model</span>
-                <select
-                  aria-label="OpenCode model"
+                <ModelSelect
+                  ariaLabel="OpenCode model"
                   value={pickedModel}
-                  onChange={(e) => {
+                  onChange={(val) => {
                     userTouchedTargetRef.current = true;
-                    setPickedModel(e.target.value);
+                    setPickedModel(val);
                   }}
-                  className="min-w-0 flex-1 truncate rounded border border-zinc-800 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-200 outline-none transition-colors hover:border-zinc-700 focus:border-orange-500/70"
-                >
-                  <option value="">
-                    {effectiveDefaultModel
+                  models={serverModels}
+                  favoriteModels={favoriteModels}
+                  defaultLabel={
+                    effectiveDefaultModel
                       ? `Default (${shortModelLabel(effectiveDefaultModel, serverModels)})`
                       : defaultModelObj
                         ? `Default (${defaultModelObj.name})`
-                        : "Default model"}
-                  </option>
-                  {serverModels.map((m) => (
-                    <option key={m.key} value={m.key}>
-                      {m.name} ({m.providerID})
-                    </option>
-                  ))}
-                </select>
+                        : "Default model"
+                  }
+                  wrapperClassName="flex min-w-0 flex-1 items-center gap-1"
+                  className="min-w-0 flex-1 truncate rounded border border-zinc-800 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-200 outline-none transition-colors hover:border-zinc-700 focus:border-orange-500/70"
+                />
               </div>
               <div className="flex items-center gap-2">
                 <span className="w-11 shrink-0 font-mono text-[10.5px] text-zinc-500">Title</span>
@@ -10727,6 +10832,7 @@ function SettingsPage({
   const [newPassword, setNewPassword] = useState("");
   const [newDir, setNewDir] = useState("/Users/justinyu");
   const [showAddServer, setShowAddServer] = useState(false);
+  const [favModelQuery, setFavModelQuery] = useState("");
 
   const card = "rounded-lg border border-zinc-800/90 bg-zinc-900/40 p-4 space-y-3";
   const row = "flex items-center justify-between gap-4 py-2 border-b border-zinc-800/40 last:border-b-0";
@@ -10917,20 +11023,127 @@ function SettingsPage({
                 </p>
               </div>
 
-              <select
-                aria-label="Global Default OpenCode Model"
+              <ModelSelect
+                ariaLabel="Global Default OpenCode Model"
                 value={ocConfig.defaultModel ?? ""}
-                onChange={(e) => onOcConfig({ defaultModel: e.target.value })}
+                onChange={(val) => onOcConfig({ defaultModel: val })}
+                models={allDiscoveredModels}
+                favoriteModels={ocConfig.favoriteModels ?? []}
+                defaultLabel="(Server default — let each node decide)"
                 className="max-w-xs truncate rounded-md border border-zinc-800 bg-zinc-950 px-3 py-1.5 font-mono text-[12px] text-zinc-200 outline-none focus:border-zinc-700"
-              >
-                <option value="">(Server default — let each node decide)</option>
-                {allDiscoveredModels.map((m) => (
-                  <option key={m.key} value={m.key}>
-                    {m.name} ({m.providerID})
-                  </option>
-                ))}
-              </select>
+              />
             </div>
+          </div>
+
+          {/* Favorite Models Card */}
+          <div className="rounded-lg border border-zinc-800/90 bg-zinc-900/40 p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="flex items-center gap-2">
+                  <h3 className="text-[13px] font-semibold text-zinc-100">Favorite Models</h3>
+                  <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
+                    {(ocConfig.favoriteModels ?? []).length} selected
+                  </span>
+                </div>
+                <p className="mt-0.5 text-[12px] text-zinc-500">
+                  Pick a few models to show first in model switchers. You can still expand the full list anytime.
+                </p>
+              </div>
+              {(ocConfig.favoriteModels ?? []).length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => onOcConfig({ favoriteModels: [] })}
+                  className="rounded border border-zinc-800 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+                >
+                  Clear all
+                </button>
+              )}
+            </div>
+
+            {(ocConfig.favoriteModels ?? []).length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {(ocConfig.favoriteModels ?? []).map((key) => {
+                  const found = allDiscoveredModels.find((m) => m.key === key);
+                  return (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() =>
+                        onOcConfig({
+                          favoriteModels: (ocConfig.favoriteModels ?? []).filter((k) => k !== key),
+                        })
+                      }
+                      title="Remove from favorites"
+                      className="inline-flex items-center gap-1 rounded-md border border-orange-500/30 bg-orange-950/30 px-2 py-0.5 font-mono text-[11px] text-orange-300 hover:border-orange-500/60 hover:bg-orange-950/50"
+                    >
+                      <span>★</span>
+                      <span>{found ? `${found.name} (${found.providerID})` : key}</span>
+                      <span className="text-orange-400/70">×</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {allDiscoveredModels.length > 0 ? (
+              <div className="space-y-2">
+                <input
+                  type="text"
+                  value={favModelQuery}
+                  onChange={(e) => setFavModelQuery(e.target.value)}
+                  placeholder="Filter models by name or provider…"
+                  className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-[11.5px] text-zinc-200 outline-none placeholder:text-zinc-600 focus:border-zinc-700"
+                />
+                <div className="max-h-48 overflow-y-auto rounded-md border border-zinc-800/80 bg-zinc-950/60 divide-y divide-zinc-800/50">
+                  {allDiscoveredModels
+                    .filter((m) => {
+                      const q = favModelQuery.trim().toLowerCase();
+                      if (!q) return true;
+                      return (
+                        m.name.toLowerCase().includes(q) ||
+                        m.providerID.toLowerCase().includes(q) ||
+                        m.key.toLowerCase().includes(q)
+                      );
+                    })
+                    .map((m) => {
+                      const favs = ocConfig.favoriteModels ?? [];
+                      const isFav = favs.includes(m.key);
+                      return (
+                        <button
+                          key={m.key}
+                          type="button"
+                          onClick={() =>
+                            onOcConfig({
+                              favoriteModels: isFav
+                                ? favs.filter((k) => k !== m.key)
+                                : [...favs, m.key],
+                            })
+                          }
+                          className={`flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left font-mono text-[11.5px] transition-colors ${
+                            isFav
+                              ? "bg-orange-950/20 text-orange-200 hover:bg-orange-950/35"
+                              : "text-zinc-300 hover:bg-zinc-900"
+                          }`}
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <span className={isFav ? "text-orange-400" : "text-zinc-600"}>
+                              {isFav ? "★" : "☆"}
+                            </span>
+                            <span className="truncate">{m.name}</span>
+                          </span>
+                          <span className="shrink-0 text-[10.5px] text-zinc-500">
+                            {m.providerID}
+                          </span>
+                        </button>
+                      );
+                    })}
+                </div>
+              </div>
+            ) : (
+              <p className="font-mono text-[11px] text-zinc-500">
+                Connect an OpenCode server to load available models.
+              </p>
+            )}
           </div>
 
           {/* Execution Fleet Nodes List */}
@@ -11035,23 +11248,19 @@ function SettingsPage({
                       <div className="flex items-center gap-1.5">
                         <span className="text-zinc-400">Default Model for ~{srv.id}:</span>
                       </div>
-                      <select
-                        aria-label={`Default Model for ${srv.name}`}
+                      <ModelSelect
+                        ariaLabel={`Default Model for ${srv.name}`}
                         value={srv.defaultModel ?? ""}
-                        onChange={(e) => updateServerField(srv.id, { defaultModel: e.target.value })}
-                        className="max-w-xs truncate rounded border border-zinc-800 bg-zinc-900 px-2.5 py-1 font-mono text-[11px] text-zinc-200 outline-none focus:border-zinc-700"
-                      >
-                        <option value="">
-                          {ocConfig.defaultModel
+                        onChange={(val) => updateServerField(srv.id, { defaultModel: val })}
+                        models={srvModels}
+                        favoriteModels={ocConfig.favoriteModels ?? []}
+                        defaultLabel={
+                          ocConfig.defaultModel
                             ? `Inherit global (${shortModelLabel(ocConfig.defaultModel)})`
-                            : "(Server default)"}
-                        </option>
-                        {srvModels.map((m) => (
-                          <option key={m.key} value={m.key}>
-                            {m.name} ({m.providerID}){m.isDefault ? " [node default]" : ""}
-                          </option>
-                        ))}
-                      </select>
+                            : "(Server default)"
+                        }
+                        className="max-w-xs truncate rounded border border-zinc-800 bg-zinc-900 px-2.5 py-1 font-mono text-[11px] text-zinc-200 outline-none focus:border-zinc-700"
+                      />
                     </div>
 
                     {/* Associated Projects / Repos */}
