@@ -349,6 +349,9 @@ function parseAdd(
 export default function App() {
   const [token, setToken] = useState(() => load("tb_token", ""));
   const [projectId, setProjectId] = useState(() => load("tb_project", ""));
+  const projectIdRef = useRef(projectId);
+  projectIdRef.current = projectId;
+  const syncedProjectRef = useRef(projectId);
   const [projects, setProjects] = useState<Project[]>(() => load("tb_projects", []));
   const [tasks, setTasks] = useState<Task[]>([]);
   const tasksRef = useRef<Task[]>([]);
@@ -706,34 +709,52 @@ export default function App() {
   };
 
   const switchProject = (id: string) => {
+    syncedProjectRef.current = "";
     save("tb_project", id);
+    save("tb_sections", {});
+    save("tb_section_list", []);
+    save("tb_roles", {});
+    setSections({});
+    setSectionList([]);
+    setRoles({});
+    setTasks([]);
+    setExpandedId(null);
     setProjectId(id); // refresh() re-fetches tasks/sections and re-detects roles
   };
 
-  const createSection = async (name: string): Promise<SectionInfo> => {
-    const s = (await api(token, "/sections", "POST", { name, project_id: projectId })) as SectionInfo;
-    setSectionList((l) => {
-      const next = [...l, s];
-      save("tb_section_list", next);
-      return next;
-    });
-    setSections((m) => {
-      const next = { ...m, [name.toLowerCase()]: s.id };
-      save("tb_sections", next);
-      return next;
-    });
+  const createSection = async (name: string, targetProjectId = projectId): Promise<SectionInfo> => {
+    const s = (await api(token, "/sections", "POST", {
+      name,
+      project_id: targetProjectId,
+    })) as SectionInfo;
+    if (projectIdRef.current === targetProjectId) {
+      setSectionList((l) => {
+        const next = [...l, s];
+        save("tb_section_list", next);
+        return next;
+      });
+      setSections((m) => {
+        const next = { ...m, [name.toLowerCase()]: s.id };
+        save("tb_sections", next);
+        return next;
+      });
+    }
     return s;
   };
 
   const refresh = useCallback(async () => {
-    if (!token || !projectId) return;
+    const targetProjectId = projectId;
+    if (!token || !targetProjectId) return;
     try {
       await flushQueue(token);
+      if (projectIdRef.current !== targetProjectId) return;
       const [pr, sec, ts] = await Promise.all([
         api(token, "/projects").catch(() => null),
-        api(token, `/sections?project_id=${projectId}`),
-        api(token, `/tasks?project_id=${projectId}`),
+        api(token, `/sections?project_id=${targetProjectId}`),
+        api(token, `/tasks?project_id=${targetProjectId}`),
       ]);
+      if (projectIdRef.current !== targetProjectId) return;
+      syncedProjectRef.current = targetProjectId;
       if (pr) {
         const plist = arr<Project>(pr)
           .filter((p) => p.name !== "Inbox")
@@ -1005,8 +1026,42 @@ export default function App() {
       mode?: "save" | "drive" | "agent";
       autoTitle?: boolean;
       skipParse?: boolean;
+      targetRole?: Role;
     },
   ) => {
+    const targetProjectId = projectId;
+    let activeSections = sections;
+    let activeSectionList = sectionList;
+    let activeRoles = roles;
+
+    if (syncedProjectRef.current !== targetProjectId && token && targetProjectId) {
+      try {
+        const sec = await api(token, `/sections?project_id=${targetProjectId}`);
+        const list = arr<SectionInfo>(sec);
+        const map: SectionMap = {};
+        for (const s of list) map[s.name.toLowerCase()] = s.id;
+        const nextRoles: RoleMap = {};
+        for (const d of ROLE_DEF) {
+          const hit = d.names.map((n) => map[n]).find(Boolean);
+          if (hit) nextRoles[d.role] = hit;
+        }
+        activeSectionList = list;
+        activeSections = map;
+        activeRoles = nextRoles;
+        if (projectIdRef.current === targetProjectId) {
+          syncedProjectRef.current = targetProjectId;
+          save("tb_section_list", list);
+          save("tb_sections", map);
+          save("tb_roles", nextRoles);
+          setSectionList(list);
+          setSections(map);
+          setRoles(nextRoles);
+        }
+      } catch {
+        /* fall through with current state */
+      }
+    }
+
     const p = extra?.skipParse
       ? {
           content: raw.trim(),
@@ -1017,7 +1072,7 @@ export default function App() {
           repo: undefined,
           prompt: undefined,
         }
-      : parseAdd(raw, sections, ocConfig.servers, ocProjectsByServer);
+      : parseAdd(raw, activeSections, ocConfig.servers, ocProjectsByServer);
     if (!p.content) {
       if (extra?.prompt) {
         p.content = deriveTitleFromPrompt(extra.prompt);
@@ -1025,7 +1080,39 @@ export default function App() {
         return;
       }
     }
-    const sectionId = (p.sectionName && sections[p.sectionName.toLowerCase()]) || fallbackSection;
+
+    let resolvedFallback =
+      fallbackSection && activeSectionList.some((s) => s.id === fallbackSection)
+        ? fallbackSection
+        : extra?.targetRole
+          ? activeRoles[extra.targetRole]
+          : undefined;
+
+    if (!p.sectionName && !resolvedFallback && extra?.targetRole === "focus" && token && targetProjectId) {
+      const existingHit = ROLE_DEF[0].names.map((n) => activeSections[n]).find(Boolean);
+      if (existingHit) {
+        resolvedFallback = existingHit;
+        const nextRoles = { ...activeRoles, focus: existingHit };
+        activeRoles = nextRoles;
+        if (projectIdRef.current === targetProjectId) updateRoles(nextRoles);
+      } else {
+        try {
+          const created = await createSection("Focus", targetProjectId);
+          resolvedFallback = created.id;
+          const nextRoles = { ...activeRoles, focus: created.id };
+          activeRoles = nextRoles;
+          if (projectIdRef.current === targetProjectId) {
+            updateRoles(nextRoles);
+            showToast('Created "Focus" section in this project');
+          }
+        } catch {
+          /* fall through — task will be created unsectioned if section creation fails */
+        }
+      }
+    }
+
+    const sectionId =
+      (p.sectionName && activeSections[p.sectionName.toLowerCase()]) || resolvedFallback;
     const repo = extra?.repo || p.repo || "";
     const jiraKey = (extra?.jira || extractJiraKey(p.content) || "").toUpperCase();
     const explicitServer = extra?.server || p.server;
@@ -1142,7 +1229,7 @@ export default function App() {
     const body = (withDur: boolean) => ({
       content: p.content,
       ...(description ? { description } : {}),
-      project_id: projectId,
+      project_id: targetProjectId,
       ...(sectionId ? { section_id: sectionId } : {}),
       ...(withDur && p.duration != null ? { duration: p.duration, duration_unit: "minute" } : {}),
       ...(p.priority ? { priority: p.priority } : {}),
@@ -2326,11 +2413,11 @@ export default function App() {
             onMoveProject={otherProjects.length ? moveToProject : undefined}
             projects={otherProjects}
             onAdd={(raw, extra) => {
-              if (extra?.mode === "agent" && roles.focus) {
-                void addTask(raw, roles.focus, extra);
+              if (extra?.mode === "agent" || extra?.targetRole === "focus") {
+                void addTask(raw, roles.focus, { ...extra, targetRole: "focus" });
                 setView("focus");
               } else {
-                void addTask(raw, roles.backlog, { ...extra, mode: "save" });
+                void addTask(raw, roles.backlog, { ...extra, mode: "save", targetRole: "backlog" });
               }
             }}
             onComplete={completeWithLog}
@@ -2383,6 +2470,7 @@ export default function App() {
                 server: s.serverId,
                 model: s.modelKey,
                 sessions: [s.id],
+                targetRole: "focus",
               });
               showToast(`Tracked "${s.title}" (${s.serverId}) in Focus`);
             }}
@@ -2662,6 +2750,7 @@ type AddExtra = {
   mode?: "save" | "drive" | "agent";
   autoTitle?: boolean;
   skipParse?: boolean;
+  targetRole?: Role;
 };
 
 function JiraPullStage({
@@ -3352,6 +3441,7 @@ function FocusView({
       prompt: `Work on Jira issue ${issue.key}: ${issue.summary}`,
       sessions: matchedSessionIds,
       mode: target === "agent" && !hasMatchedSession ? "agent" : "save",
+      targetRole: target === "backlog" ? "backlog" : "focus",
     });
     if (hasMatchedSession) {
       void syncSessionToJiraIssue({
@@ -4039,25 +4129,23 @@ function FocusView({
               </ul>
             )}
 
-            {focusId && (
-              <AddRow
-                defaultToLastWorkableTarget
-                ocConnected={ocConnected}
-                ocServers={ocServers}
-                ocServerOnlineById={ocServerOnlineById}
-                ocModelsByServer={ocModelsByServer}
-                favoriteModels={favoriteModels}
-                ocProjectsByServer={ocProjectsByServer}
-                onAddProject={onAddProject}
-                onRefreshProjects={onRefreshProjects}
-                defaultServerId={defaultServerId}
-                label="Add to Focus"
-                placeholder="What needs your focus? (@project, 25m, p1)"
-                hotkey="n"
-                sections={sections}
-                onAdd={(raw, extra) => onAdd(raw, focusId, extra)}
-              />
-            )}
+            <AddRow
+              defaultToLastWorkableTarget
+              ocConnected={ocConnected}
+              ocServers={ocServers}
+              ocServerOnlineById={ocServerOnlineById}
+              ocModelsByServer={ocModelsByServer}
+              favoriteModels={favoriteModels}
+              ocProjectsByServer={ocProjectsByServer}
+              onAddProject={onAddProject}
+              onRefreshProjects={onRefreshProjects}
+              defaultServerId={defaultServerId}
+              label="Add to Focus"
+              placeholder="What needs your focus? (@project, 25m, p1)"
+              hotkey="n"
+              sections={sections}
+              onAdd={(raw, extra) => onAdd(raw, focusId, { ...extra, targetRole: "focus" })}
+            />
 
             {bufferId && (
               <AddRow
@@ -4466,7 +4554,7 @@ function BacklogView({
     const targetSrv = ocServers.find((s) => s.id === defaultServerId);
     const resolvedModel = targetSrv?.defaultModel || discoveredNodeDefault;
     onAdd(
-      `${title}${target === "focus" ? " #Focus" : ""}`,
+      title,
       {
         jira: issue.key,
         repo: issue.suggestedRepo || undefined,
@@ -4476,6 +4564,7 @@ function BacklogView({
         prompt: `Work on Jira issue ${issue.key}: ${issue.summary}`,
         sessions: matchedSessionIds,
         mode: target === "agent" && !hasMatchedSession ? "agent" : "save",
+        targetRole: target === "backlog" ? "backlog" : "focus",
       },
     );
     if (hasMatchedSession) {
