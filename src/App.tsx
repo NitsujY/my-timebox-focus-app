@@ -285,8 +285,9 @@ function parseAdd(
 ) {
   let text = raw;
   let prompt: string | undefined;
-  const slashIdx = text.indexOf("//");
-  if (slashIdx !== -1) {
+  const slashMatch = text.match(/(?:^|\s)\/\//);
+  if (slashMatch && slashMatch.index !== undefined) {
+    const slashIdx = text.indexOf("//", slashMatch.index);
     prompt = text.slice(slashIdx + 2).trim() || undefined;
     text = text.slice(0, slashIdx);
   }
@@ -307,13 +308,14 @@ function parseAdd(
     priority = 5 - +n;
     return " ";
   });
-  content = content.replace(/\s~([\w.-]+)(?=\s)/, (_m, s: string) => {
+  content = content.replace(/\s~([\w.-]+)(?=\s)/, (m, s: string) => {
     const hit = servers?.find(
       (srv) =>
         srv.id.toLowerCase() === s.toLowerCase() ||
         srv.name.toLowerCase() === s.toLowerCase(),
     );
-    server = hit ? hit.id : s;
+    if (!hit) return m;
+    server = hit.id;
     return " ";
   });
   const activeSrv = servers?.find((s) => s.id === server) ?? servers?.[0];
@@ -322,7 +324,7 @@ function parseAdd(
     (activeSrv && projectsByServer?.[activeSrv.id]) ||
     [];
   const candidateRepos = mergeRepos(activeSrv?.repos?.length ? activeSrv.repos : KNOWN_REPOS, discovered);
-  content = content.replace(/\s@([\w./-]+)(?=\s)/, (_m, r: string) => {
+  content = content.replace(/\s@([\w./-]+)(?=\s)/, (m, r: string) => {
     const match =
       candidateRepos.find(
         (k) =>
@@ -334,7 +336,8 @@ function parseAdd(
           k.label.toLowerCase() === r.toLowerCase() ||
           k.label.toLowerCase().endsWith(`/${r.toLowerCase()}`),
       );
-    repo = match ? match.label : r;
+    if (!match) return m;
+    repo = match.label;
     return " ";
   });
   return {
@@ -1090,6 +1093,13 @@ export default function App() {
         return;
       }
     }
+    let overflowNote = "";
+    if (p.content.length > 500) {
+      if (!extra?.note && !extra?.prompt && !p.prompt) {
+        overflowNote = p.content;
+      }
+      p.content = deriveTitleFromPrompt(p.content, 120);
+    }
 
     let resolvedFallback =
       fallbackSection && activeSectionList.some((s) => s.id === fallbackSection)
@@ -1145,7 +1155,7 @@ export default function App() {
       ? (extra?.model || targetSrv?.defaultModel || ocConfig.defaultModel || discoveredNodeDefault || "")
       : "";
     const prompt = extra?.prompt || p.prompt || "";
-    const note = extra?.note || "";
+    const note = extra?.note || overflowNote;
     const linkedSessions = extra?.sessions ? [...extra.sessions] : [];
 
     const initialDescription = formatTaskDescription({
@@ -9407,12 +9417,23 @@ function AddRow({
     return () => window.removeEventListener("keydown", h);
   }, [hotkey]);
 
-  const parsed = parseAdd(v, sections, ocServers, ocProjectsByServer);
+  const isLongOrMultiline = v.includes("\n") || v.length > 140;
+  const parsed = isLongOrMultiline
+    ? {
+        content: v.trim(),
+        duration: undefined,
+        priority: undefined,
+        sectionName: undefined,
+        server: undefined,
+        repo: undefined,
+        prompt: undefined,
+      }
+    : parseAdd(v, sections, ocServers, ocProjectsByServer);
   const effectiveServerId =
-    parsed.server ||
+    (!userTouchedTargetRef.current && parsed.server) ||
     (pickedServerId === "none"
       ? ""
-      : pickedServerId || (parsed.repo || parsed.prompt ? defaultServerId : ""));
+      : pickedServerId || (!userTouchedTargetRef.current && (parsed.repo || parsed.prompt) ? defaultServerId : ""));
   const isAgentComposer = Boolean(effectiveServerId) && !inline;
 
   useEffect(() => {
@@ -9431,7 +9452,8 @@ function AddRow({
   const defaultModelObj = serverModels.find((m) => m.isDefault);
   const effectiveDefaultModel = activeSrvObj?.defaultModel || defaultModelObj?.key || "";
   const effectiveRepo =
-    parsed.repo || (pickedServerId === "none" ? "" : pickedRepo);
+    (!userTouchedTargetRef.current && parsed.repo) ||
+    (pickedServerId === "none" ? "" : pickedRepo);
   const isTargetServerOnline = effectiveServerId
     ? (ocServerOnlineById[effectiveServerId] ?? ocConnected)
     : false;
@@ -9492,7 +9514,7 @@ function AddRow({
         rawForAdd = customTitle;
         promptForAdd = trimmedInput;
         skipParse = true;
-      } else if (parsed.prompt && !/^https?:\/\//i.test(trimmedInput) && parsed.content) {
+      } else if (parsed.prompt && !trimmedInput.includes("\n") && parsed.content && parsed.content.length <= 120) {
         rawForAdd = parsed.content;
         promptForAdd = parsed.prompt;
       } else {
