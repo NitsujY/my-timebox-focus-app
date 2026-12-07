@@ -1446,6 +1446,9 @@ export default function App() {
     }
   };
 
+  const abortedDispatchRef = useRef<Set<string>>(new Set());
+  const inFlightSessionByTaskRef = useRef<Map<string, { sid: string; serverId: string }>>(new Map());
+
   // Send prompt to OpenCode session on the task's assigned server (creates session if none linked yet).
   // If that server is offline (e.g. on mobile), queues the task in Todoist (`srv=<id> queue=1`).
   const handToAgent = useCallback(
@@ -1461,6 +1464,8 @@ export default function App() {
       const resolvedId = tmpIdMapRef.current.get(t.id) ?? t.id;
       const currentTask =
         tasksRef.current.find((x) => x.id === resolvedId || x.id === t.id) ?? t;
+      abortedDispatchRef.current.delete(currentTask.id);
+      abortedDispatchRef.current.delete(t.id);
       if (drivingTaskId === currentTask.id || drivingTaskId === t.id) setDrivingTaskId(null);
 
       // When triggering manually from Backlog (or another non-focus section), move directly to Focus
@@ -1514,6 +1519,10 @@ export default function App() {
             serverId,
             modelKey: modelKey || undefined,
             onSessionCreated: (createdSid) => {
+              inFlightSessionByTaskRef.current.set(currentTask.id, { sid: createdSid, serverId });
+              if (abortedDispatchRef.current.has(currentTask.id) || abortedDispatchRef.current.has(t.id)) {
+                void interruptOpenCodeSession(createdSid, serverId).catch(() => {});
+              }
               const linked = Array.from(new Set([...meta.sessions, createdSid]));
               const optimisticDesc = formatTaskDescription({
                 note: effectiveNote,
@@ -1549,6 +1558,7 @@ export default function App() {
             await switchOpenCodeSessionModel(sid, modelOverride, serverId).catch(() => {});
           }
           invalidateSessionSummary(sid);
+          inFlightSessionByTaskRef.current.set(currentTask.id, { sid, serverId });
           try {
             await sendOpenCodePrompt(sid, rawPromptText, serverId, {
               pendingFormId: existingLive?.form?.id,
@@ -1801,6 +1811,7 @@ export default function App() {
 
   // Stop / interrupt a running or queued OpenCode session inline without completing the task
   const stopTaskSession = async (t: Task) => {
+    abortedDispatchRef.current.add(t.id);
     launchingQueueRef.current.delete(t.id);
     queueFailCooldownRef.current.delete(t.id);
     autoPilotFailedRef.current.add(t.id);
@@ -1811,6 +1822,7 @@ export default function App() {
       await updateTask(t.id, { description: nextDesc }).catch(() => {});
     }
 
+    const inFlight = inFlightSessionByTaskRef.current.get(t.id);
     const running = ocSessionsRef.current.filter(
       (s) =>
         meta.sessions.includes(s.id) &&
@@ -1826,10 +1838,23 @@ export default function App() {
         }
         invalidateSessionSummary(s.id);
       }
+      inFlightSessionByTaskRef.current.delete(t.id);
       void syncOpenCode();
       showToast(`Stopped agent on ${running[0].serverId}`);
+    } else if (inFlight) {
+      try {
+        await interruptOpenCodeSession(inFlight.sid, inFlight.serverId);
+        invalidateSessionSummary(inFlight.sid);
+        inFlightSessionByTaskRef.current.delete(t.id);
+        void syncOpenCode();
+        showToast(`Stopped agent on ${inFlight.serverId}`);
+      } catch {
+        showToast(`Could not stop the agent on ${inFlight.serverId}`);
+      }
     } else if (meta.queued) {
       showToast("Stopped queued task execution");
+    } else {
+      showToast("Stopping agent…");
     }
   };
 
@@ -4751,6 +4776,19 @@ function BacklogView({
                 </span>
               )}
               {targetBadge && <span className="text-zinc-500">{targetBadge}</span>}
+              {triage === "working" && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onInterrupt(t);
+                  }}
+                  title="Stop running agent"
+                  className="rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 text-[10px] text-zinc-400 hover:border-red-500/40 hover:text-red-400"
+                >
+                  Stop
+                </button>
+              )}
               {onMove && (
                 <button
                   type="button"
@@ -6900,6 +6938,13 @@ function RowEditor({
       (summary?.turns && summary.turns.length > 0) ||
       pendingSteer,
   );
+  const isAgentActive = Boolean(
+    onInterrupt &&
+      (triage === "working" ||
+        liveSession?.status === "running" ||
+        liveSession?.status === "question" ||
+        pendingSteer),
+  );
 
   const unlinkedExplicitlyRef = useRef(false);
   const userChangedModelRef = useRef(false);
@@ -7913,6 +7958,22 @@ function RowEditor({
                 onDuration={onDuration}
               />
 
+              {isAgentActive && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPendingSteer(null);
+                    onInterrupt?.();
+                  }}
+                  title="Stop running agent session"
+                  aria-label="Stop running agent session"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-red-500/40 bg-red-950/40 px-3 py-1.5 font-mono text-[12px] font-medium text-red-300 hover:bg-red-900/50 hover:text-red-200 transition-colors"
+                >
+                  <span>■</span>
+                  <span className="hidden sm:inline">Stop</span>
+                </button>
+              )}
+
               {onStartCountdown && (
                 <button
                   type="button"
@@ -8516,6 +8577,21 @@ function RowEditor({
                 />
                 <div className="flex shrink-0 items-center gap-1.5 pb-0.5">
                   {modelSelectEl}
+                  {isAgentActive && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPendingSteer(null);
+                        onInterrupt?.();
+                      }}
+                      title="Stop running agent session"
+                      aria-label="Stop running agent session"
+                      className="inline-flex h-7 items-center gap-1 rounded-lg border border-red-500/40 bg-red-950/40 px-2.5 font-mono text-[11.5px] font-medium text-red-300 hover:bg-red-900/50 hover:text-red-200 transition-colors cursor-pointer"
+                    >
+                      <span>■</span>
+                      <span>Stop</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={submitToAgent}
@@ -8960,6 +9036,20 @@ function RowEditor({
                     className="inline-flex h-6.5 items-center justify-center rounded border border-zinc-800 bg-zinc-900 px-2 text-[11.5px] font-medium text-zinc-200 transition-colors hover:border-zinc-700 hover:bg-zinc-800 hover:text-white"
                   >
                     ✓ Done
+                  </button>
+                )}
+                {isAgentActive && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPendingSteer(null);
+                      onInterrupt?.();
+                    }}
+                    title="Stop running agent session"
+                    aria-label="Stop running agent session"
+                    className="inline-flex h-6.5 items-center justify-center gap-1 rounded border border-red-500/40 bg-red-950/40 px-2 font-mono text-[11.5px] font-medium text-red-300 transition-colors hover:bg-red-900/50 hover:text-red-200"
+                  >
+                    ■ Stop
                   </button>
                 )}
                 <button
