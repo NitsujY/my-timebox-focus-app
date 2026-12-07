@@ -385,6 +385,7 @@ export default function App() {
   );
   const [showRef, setShowRef] = useState(false);
   const [error, setError] = useState("");
+  const [dismissedError, setDismissedError] = useState("");
 
   // --- OpenCode Flight Deck State (Multi-Server) ---
   const [ocConfig, setOcConfig] = useState<OpenCodeConfig>(() => loadOpenCodeConfig());
@@ -818,6 +819,7 @@ export default function App() {
         });
       }
       setError("");
+      setDismissedError("");
     } catch (e) {
       setError(
         e instanceof TypeError ? "Couldn't reach Todoist — retrying in 30s" : String(e),
@@ -2259,6 +2261,37 @@ export default function App() {
           </div>
         </div>
       </header>
+      {((error && error !== dismissedError) || remapNeeded) && (
+        <div className="pointer-events-none fixed top-11 left-1/2 z-30 flex w-full max-w-lg -translate-x-1/2 flex-col items-center gap-2 px-3">
+          {error && error !== dismissedError && (
+            <div className="pointer-events-auto flex items-center gap-2.5 rounded-full border border-red-500/30 bg-zinc-900/95 px-3.5 py-1.5 text-[12px] text-zinc-300 shadow-lg backdrop-blur">
+              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-red-500" />
+              <span className="truncate">{error}</span>
+              <button
+                type="button"
+                className="shrink-0 text-zinc-500 hover:text-zinc-200"
+                aria-label="Dismiss sync error"
+                onClick={() => setDismissedError(error)}
+              >
+                ×
+              </button>
+            </div>
+          )}
+          {remapNeeded && (
+            <div className="pointer-events-auto flex w-full items-center justify-between gap-4 rounded-md border border-zinc-800 bg-zinc-900/95 px-4 py-2.5 shadow-lg backdrop-blur">
+              <p className="text-[13px] text-zinc-400">
+                A mapped section changed in Todoist — re-map your sections.
+              </p>
+              <button
+                className={`${btn} shrink-0 text-orange-500`}
+                onClick={() => setView("settings")}
+              >
+                Re-map
+              </button>
+            </div>
+          )}
+        </div>
+      )}
       <main
         className={`mx-auto w-full flex-1 min-h-0 flex flex-col px-2.5 sm:px-4 ${
           view === "focus" || view === "backlog"
@@ -2266,20 +2299,6 @@ export default function App() {
             : "pt-5 pb-10 max-w-5xl overflow-y-auto"
         }`}
       >
-        {error && <p className="mb-4 text-[13px] text-zinc-500">{error}</p>}
-        {remapNeeded && (
-          <div className="mb-4 flex items-center justify-between gap-4 rounded-md border border-zinc-800 bg-zinc-900 px-4 py-3">
-            <p className="text-[13px] text-zinc-400">
-              A mapped section changed in Todoist — re-map your sections.
-            </p>
-            <button
-              className={`${btn} shrink-0 text-orange-500`}
-              onClick={() => setView("settings")}
-            >
-              Re-map
-            </button>
-          </div>
-        )}
         {view === "settings" ? (
           <SettingsPage
             prefs={prefs}
