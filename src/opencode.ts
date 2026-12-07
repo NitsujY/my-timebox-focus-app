@@ -659,6 +659,10 @@ export type OpenCodeFormField = {
   custom?: boolean;
   required?: boolean;
   options?: OpenCodeFormOption[];
+  hidden?: boolean;
+  when?: { key: string; op: "eq" | "neq"; value: string | number | boolean }[];
+  default?: string | number | boolean | string[];
+  url?: string;
 };
 
 export type OpenCodeFormRequest = {
@@ -667,6 +671,37 @@ export type OpenCodeFormRequest = {
   title: string;
   fields: OpenCodeFormField[];
 };
+
+export type FormDraft = Record<string, string | string[]>;
+
+export function visibleFormFields(form: OpenCodeFormRequest, draft: FormDraft) {
+  return form.fields.filter((field) => !field.hidden && field.when?.every((condition) => {
+    const value = draft[condition.key] ?? form.fields.find((f) => f.key === condition.key)?.default;
+    const equal = value !== undefined && String(value) === String(condition.value);
+    return condition.op === "eq" ? equal : !equal;
+  }) !== false);
+}
+
+export function formAnswer(form: OpenCodeFormRequest, draft: FormDraft) {
+  const answer: Record<string, string | number | boolean | string[]> = {};
+  for (const field of visibleFormFields(form, draft)) {
+    if (field.type === "external") continue;
+    const value = draft[field.key] ?? field.default;
+    if (value === undefined || value === "" || (Array.isArray(value) && !value.length)) {
+      if (field.required) throw new Error(`Answer ${field.title || field.key} first`);
+      continue;
+    }
+    if (field.type === "number" || field.type === "integer") {
+      const n = Number(value);
+      if (!Number.isFinite(n) || (field.type === "integer" && !Number.isInteger(n))) {
+        throw new Error(`Enter a valid ${field.type} for ${field.title || field.key}`);
+      }
+      answer[field.key] = n;
+    } else if (field.type === "boolean") answer[field.key] = String(value) === "true";
+    else answer[field.key] = value;
+  }
+  return answer;
+}
 
 export type OpenCodePermissionRequest = {
   id: string;
@@ -1312,7 +1347,7 @@ export function getOpenCodeWebUrl(sessionID?: string, srv?: OpenCodeServer): str
   return sessionID ? `${root}/session/${sessionID}` : root;
 }
 
-async function fetchSingleServerSnapshot(srv: OpenCodeServer): Promise<{
+async function fetchSingleServerSnapshot(srv: OpenCodeServer, linkedSessions: Set<string>): Promise<{
   ok: boolean;
   sessions: OpenCodeLiveSession[];
   models: OpenCodeModelOption[];
@@ -1328,33 +1363,34 @@ async function fetchSingleServerSnapshot(srv: OpenCodeServer): Promise<{
   const base = resolveOpenCodeBase(srv.endpoint);
   const headers = buildServerHeaders(srv);
   try {
-    const [sesRes, actRes, formRes, permRes, models, projects] = await Promise.all([
+    const [sesRes, actRes, models, projects] = await Promise.all([
       fetch(`${base}/session?limit=30&order=desc`, { headers }),
       fetch(`${base}/session/active`, { headers }),
-      fetch(`${base}/form`, { headers }),
-      fetch(`${base}/permission/request`, { headers }),
       fetchServerModels(srv),
       fetchServerProjects(srv),
     ]);
-    if (!sesRes.ok) return { ok: false, sessions: [], models: [], projects: [] };
-
-    const sesJson = (await sesRes.json()) as { data?: OpenCodeSessionInfo[] };
-    const actJson = actRes.ok
-      ? ((await actRes.json()) as { data?: Record<string, { type: string }> })
-      : { data: {} };
-    const formJson = formRes.ok
-      ? ((await formRes.json()) as { data?: OpenCodeFormRequest[] })
-      : { data: [] };
-    const permJson = permRes.ok
-      ? ((await permRes.json()) as { data?: OpenCodePermissionRequest[] })
-      : { data: [] };
-
-    const activeMap = actJson.data ?? {};
+    if (!sesRes.ok || !actRes.ok) throw new Error("Incomplete session snapshot");
+    const sesJson = (await sesRes.json()) as { data: OpenCodeSessionInfo[] };
+    const { data: activeMap } = (await actRes.json()) as { data: Record<string, { type: string }> };
+    const directories = new Set([""]);
+    for (const session of sesJson.data) {
+      if ((activeMap[session.id] || linkedSessions.has(session.id)) && session.location?.directory) {
+        directories.add(session.location.directory);
+      }
+    }
+    // Pending requests are location-scoped; the default location can miss a project's question.
     const formBySession = new Map<string, OpenCodeFormRequest>();
-    for (const f of formJson.data ?? []) formBySession.set(f.sessionID, f);
-
     const permBySession = new Map<string, OpenCodePermissionRequest>();
-    for (const p of permJson.data ?? []) permBySession.set(p.sessionID, p);
+    await Promise.all(Array.from(directories, async (directory) => {
+      const query = directory ? `?location[directory]=${encodeURIComponent(directory)}` : "";
+      const [forms, permissions] = await Promise.all([
+        fetch(`${base}/form${query}`, { headers }),
+        fetch(`${base}/permission/request${query}`, { headers }),
+      ]);
+      if (!forms.ok || !permissions.ok) throw new Error("Incomplete pending requests");
+      for (const f of (await forms.json()).data as OpenCodeFormRequest[]) formBySession.set(f.sessionID, f);
+      for (const p of (await permissions.json()).data as OpenCodePermissionRequest[]) permBySession.set(p.sessionID, p);
+    }));
 
     const list: OpenCodeLiveSession[] = (sesJson.data ?? []).map((s) => {
       const isRunning = Boolean(activeMap[s.id]);
@@ -1400,7 +1436,7 @@ async function fetchSingleServerSnapshot(srv: OpenCodeServer): Promise<{
 }
 
 // Fetch live state across all enabled OpenCode servers in parallel
-export async function fetchOpenCodeSnapshot(): Promise<{
+export async function fetchOpenCodeSnapshot(linkedSessions = new Set<string>()): Promise<{
   connected: boolean;
   serverOnlineById: Record<string, boolean>;
   modelsByServer: Record<string, OpenCodeModelOption[]>;
@@ -1424,7 +1460,7 @@ export async function fetchOpenCodeSnapshot(): Promise<{
   const results = await Promise.all(
     enabledServers.map(async (srv) => ({
       srv,
-      res: await fetchSingleServerSnapshot(srv),
+      res: await fetchSingleServerSnapshot(srv, linkedSessions),
     })),
   );
 
@@ -1555,6 +1591,7 @@ export async function sendOpenCodePrompt(
   text: string,
   serverId?: string,
   opts?: {
+    preserveForms?: boolean;
     pendingFormId?: string;
     pendingPermissionId?: string;
   },
@@ -1566,16 +1603,18 @@ export async function sendOpenCodePrompt(
   // Discover any pending forms on this session so steering while a question is open never deadlocks
   const formIds = new Set<string>();
   if (opts?.pendingFormId) formIds.add(opts.pendingFormId);
-  try {
-    const formRes = await fetch(`${base}/session/${sessionID}/form`, { headers });
-    if (formRes.ok) {
-      const formJson = (await formRes.json()) as { data?: Array<{ id?: string }> };
-      for (const f of formJson.data ?? []) {
-        if (f?.id) formIds.add(f.id);
+  if (!opts?.preserveForms) {
+    try {
+      const formRes = await fetch(`${base}/session/${sessionID}/form`, { headers });
+      if (formRes.ok) {
+        const formJson = (await formRes.json()) as { data?: Array<{ id?: string }> };
+        for (const f of formJson.data ?? []) {
+          if (f?.id) formIds.add(f.id);
+        }
       }
+    } catch {
+      /* ignore form discovery errors */
     }
-  } catch {
-    /* ignore form discovery errors */
   }
 
   // Ensure command & skill catalog is warm when user uses `/` or `@`
@@ -1695,26 +1734,11 @@ export async function sendOpenCodePrompt(
 export async function replyOpenCodeForm(
   sessionID: string,
   formID: string,
-  fieldKeyOrAnswers: string | Record<string, string | string[]>,
-  value?: string | string[],
+  answer: ReturnType<typeof formAnswer>,
   serverId?: string,
-  steerPrompt?: string,
 ): Promise<void> {
   const srv = resolveServer(serverId);
   const base = resolveOpenCodeBase(srv.endpoint);
-  const answer: Record<string, string | string[]> =
-    typeof fieldKeyOrAnswers === "string"
-      ? { [fieldKeyOrAnswers]: value ?? "" }
-      : fieldKeyOrAnswers;
-
-  if (steerPrompt?.trim()) {
-    await fetch(`${base}/session/${sessionID}/prompt`, {
-      method: "POST",
-      headers: buildServerHeaders(srv, true),
-      body: JSON.stringify({ text: steerPrompt.trim(), delivery: "steer" }),
-    }).catch(() => {});
-  }
-
   const res = await fetch(`${base}/session/${sessionID}/form/${formID}/reply`, {
     method: "POST",
     headers: buildServerHeaders(srv, true),
@@ -1769,10 +1793,11 @@ export async function interruptOpenCodeSession(
   } catch {
     /* ignore */
   }
-  await fetch(`${base}/session/${sessionID}/interrupt`, {
+  const res = await fetch(`${base}/session/${sessionID}/interrupt`, {
     method: "POST",
     headers,
-  }).catch(() => {});
+  });
+  if (!res.ok) throw new Error(`Interrupt on ${srv.name} failed: ${res.status}`);
 }
 
 export type SessionFileDiff = {

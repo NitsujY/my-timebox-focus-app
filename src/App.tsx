@@ -21,6 +21,8 @@ import {
   fetchSlashItemsForServer,
   findMatchingSessionsForJira,
   formatTaskDescription,
+  formAnswer,
+  visibleFormFields,
   getCachedSlashItems,
   getOpenCodeEventUrl,
   getOpenCodeWebUrl,
@@ -413,8 +415,14 @@ export default function App() {
   );
 
   // Poll configured OpenCode servers every 3s + listen to SSE `/event` on default server
+  const pollNumber = useRef(0);
+  const appliedPoll = useRef(0);
   const syncOpenCode = useCallback(async () => {
-    const snap = await fetchOpenCodeSnapshot();
+    const poll = ++pollNumber.current;
+    const linked = tasksRef.current.flatMap((t) => parseTaskDescription(t.description).sessions);
+    const snap = await fetchOpenCodeSnapshot(new Set(linked));
+    if (poll <= appliedPoll.current) return;
+    appliedPoll.current = poll;
     setOcConnected((prev) => (prev !== snap.connected ? snap.connected : prev));
     setOcServerOnlineById((prev) => {
       const keys = Object.keys(snap.serverOnlineById);
@@ -1534,27 +1542,13 @@ export default function App() {
                 });
               }
               invalidateSessionSummary(createdSid);
-              void syncOpenCode();
-              window.setTimeout(() => void syncOpenCode(), 400);
-              window.setTimeout(() => void syncOpenCode(), 1200);
             },
           });
         } else {
           if (modelOverride && modelOverride !== existingLive?.modelKey) {
             await switchOpenCodeSessionModel(sid, modelOverride, serverId).catch(() => {});
           }
-          // Optimistically mark session as running and clear any pending question/permission
-          setOcSessions((prev) =>
-            prev.map((s) =>
-              s.id === sid
-                ? { ...s, status: "running", form: undefined, permission: undefined }
-                : s,
-            ),
-          );
           invalidateSessionSummary(sid);
-          window.setTimeout(() => void syncOpenCode(), 250);
-          window.setTimeout(() => void syncOpenCode(), 900);
-          window.setTimeout(() => void syncOpenCode(), 2000);
           try {
             await sendOpenCodePrompt(sid, rawPromptText, serverId, {
               pendingFormId: existingLive?.form?.id,
@@ -1787,10 +1781,7 @@ export default function App() {
     t: Task,
     decision: "once" | "always" | "reject" = "once",
   ) => {
-    const meta = parseTaskDescription(t.description);
-    const live = ocSessions.find(
-      (s) => meta.sessions.includes(s.id) && s.permission,
-    );
+    const { liveSession: live } = resolveTaskTriage(t, ocSessions);
     if (!live?.permission) return;
     try {
       await replyOpenCodePermission(live.id, live.permission.id, decision, live.serverId);
@@ -1826,15 +1817,13 @@ export default function App() {
         (s.status === "running" || s.status === "question"),
     );
     if (running.length > 0) {
-      setOcSessions((prev) =>
-        prev.map((s) =>
-          running.some((r) => r.id === s.id)
-            ? { ...s, status: "idle", form: undefined, permission: undefined }
-            : s,
-        ),
-      );
       for (const s of running) {
-        await interruptOpenCodeSession(s.id, s.serverId);
+        try {
+          await interruptOpenCodeSession(s.id, s.serverId);
+        } catch {
+          showToast(`Could not stop the agent on ${s.serverId}`);
+          return;
+        }
         invalidateSessionSummary(s.id);
       }
       void syncOpenCode();
@@ -1865,70 +1854,37 @@ export default function App() {
   };
 
   // Answer pending OpenCode question / option picker inline (supports single option, multi-question map, multiselect, and optional steer text)
+  const submittingForms = useRef(new Set<string>());
   const answerFormOption = async (
     t: Task,
-    fieldKeyOrAnswers: string | Record<string, string | string[]>,
-    value?: string | string[],
-    label?: string,
+    form: OpenCodeFormRequest,
+    answers: Record<string, string | string[]>,
+    label: string,
     steerPrompt?: string,
   ) => {
-    const meta = parseTaskDescription(t.description);
-    const live = ocSessions.find((s) => meta.sessions.includes(s.id) && s.form);
-    if (!live?.form) {
-      if (steerPrompt?.trim()) {
-        await handToAgent(t, steerPrompt.trim(), live?.serverId || meta.server);
-      }
-      return;
-    }
-    const formId = live.form.id;
-    const normalizedAnswers: Record<string, string | string[]> =
-      typeof fieldKeyOrAnswers === "string"
-        ? (() => {
-            const field = live.form?.fields.find((f) => f.key === fieldKeyOrAnswers);
-            const rawVal = value ?? "";
-            const finalVal =
-              field?.type === "multiselect" && !Array.isArray(rawVal)
-                ? [String(rawVal)]
-                : rawVal;
-            return { [fieldKeyOrAnswers]: finalVal };
-          })()
-        : Object.fromEntries(
-            Object.entries(fieldKeyOrAnswers).map(([k, v]) => {
-              const field = live.form?.fields.find((f) => f.key === k);
-              if (field?.type === "multiselect" && !Array.isArray(v)) {
-                return [k, [String(v)]];
-              }
-              return [k, v];
-            }),
-          );
-
-    // Optimistically clear pending form and mark session running immediately
-    setOcSessions((prev) =>
-      prev.map((s) =>
-        s.id === live.id ? { ...s, status: "running", form: undefined } : s,
-      ),
-    );
+    const { liveSession: live } = resolveTaskTriage(t, ocSessionsRef.current);
+    if (live?.form?.id !== form.id || submittingForms.current.has(form.id)) return false;
+    submittingForms.current.add(form.id);
     try {
-      await replyOpenCodeForm(
-        live.id,
-        formId,
-        normalizedAnswers,
-        undefined,
-        live.serverId,
-        steerPrompt,
-      );
+      await replyOpenCodeForm(live.id, form.id, formAnswer(form, answers), live.serverId);
+      appliedPoll.current = pollNumber.current;
       invalidateSessionSummary(live.id);
-      void syncOpenCode();
-      window.setTimeout(() => void syncOpenCode(), 400);
-      window.setTimeout(() => void syncOpenCode(), 1200);
-      showToast(
-        steerPrompt?.trim()
-          ? `Answered & steered on ${live.serverId}`
-          : `Selected "${label || "answer"}" on ${live.serverId}`,
-      );
-    } catch {
-      void syncOpenCode();
-      showToast("Couldn't submit option to OpenCode");
+      if (steerPrompt?.trim()) {
+        try {
+          await sendOpenCodePrompt(live.id, steerPrompt.trim(), live.serverId, { preserveForms: true });
+        } catch {
+          showToast("Answer accepted; follow-up message failed");
+          return true;
+        }
+      }
+      showToast(`Answered “${label}” on ${live.serverId}`);
+      return true;
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : "Couldn't submit answer");
+      return false;
+    } finally {
+      await syncOpenCode();
+      submittingForms.current.delete(form.id);
     }
   };
 
@@ -1942,7 +1898,7 @@ export default function App() {
     for (const sid of meta.sessions) {
       const live = ocSessions.find((s) => s.id === sid);
       if (live?.status === "running" || live?.status === "question") {
-        interruptOpenCodeSession(sid, live.serverId);
+        void interruptOpenCodeSession(sid, live.serverId).catch(() => showToast(`Could not stop the agent on ${live.serverId}`));
       }
     }
 
@@ -3348,11 +3304,11 @@ function FocusView({
   onApprove: (t: Task, decision?: "once" | "always" | "reject") => void;
   onAnswerForm: (
     t: Task,
-    fieldKeyOrAnswers: string | Record<string, string | string[]>,
-    value?: string | string[],
-    label?: string,
+    form: OpenCodeFormRequest,
+    answers: Record<string, string | string[]>,
+    label: string,
     steerPrompt?: string,
-  ) => void;
+  ) => Promise<boolean>;
   onInterrupt: (t: Task) => void;
   onTrackOcSession: (s: OpenCodeLiveSession) => void;
   onIgnoreOcSession: (sid: string) => void;
@@ -3654,6 +3610,10 @@ function FocusView({
     laneQueuedFocus[0] ??
     laneQueuedBuffer[0] ??
     null;
+
+  useEffect(() => {
+    if (selectedTask && selectedTask.id !== selectedId) setSelectedId(selectedTask.id);
+  }, [selectedTask?.id, selectedId]);
 
   const selectTask = (id: string, openMobile = false) => {
     setTriageOpen(false);
@@ -4329,12 +4289,9 @@ function FocusView({
                 }}
                 onApprove={(dec) => {
                   onApprove(selectedTask, dec);
-                  if (dec !== "reject") advanceAfterAction(selectedTask.id);
+                  setSelectedId(selectedTask.id);
                 }}
-                onAnswerForm={(k, v, l, st) => {
-                  onAnswerForm(selectedTask, k, v, l, st);
-                  advanceAfterAction(selectedTask.id);
-                }}
+                onAnswerForm={(form, answers, label, steer) => onAnswerForm(selectedTask, form, answers, label, steer)}
                 onInterrupt={() => onInterrupt(selectedTask)}
                 onStart={onStart}
                 onMove={
@@ -4476,11 +4433,11 @@ function BacklogView({
   onApprove: (t: Task, decision?: "once" | "always" | "reject") => void;
   onAnswerForm: (
     t: Task,
-    fieldKeyOrAnswers: string | Record<string, string | string[]>,
-    value?: string | string[],
-    label?: string,
+    form: OpenCodeFormRequest,
+    answers: Record<string, string | string[]>,
+    label: string,
     steerPrompt?: string,
-  ) => void;
+  ) => Promise<boolean>;
   onInterrupt: (t: Task) => void;
   onStart?: (t: Task, minutes: number) => void;
   onMove?: (t: Task) => void;
@@ -5969,11 +5926,11 @@ function TaskRow({
   ) => void;
   onApprove: (decision?: "once" | "always" | "reject") => void;
   onAnswerForm: (
-    fieldKeyOrAnswers: string | Record<string, string | string[]>,
-    value?: string | string[],
-    label?: string,
+    form: OpenCodeFormRequest,
+    answers: Record<string, string | string[]>,
+    label: string,
     steerPrompt?: string,
-  ) => void;
+  ) => Promise<boolean>;
   onInterrupt?: () => void;
   onStart?: (t: Task, minutes: number) => void;
   onComplete?: () => void;
@@ -6500,7 +6457,7 @@ function TaskRow({
                 fallbackTitle={formQuestionTitle}
                 variant="compact"
                 onSubmitAnswers={(answers, summaryLabel, steerPrompt) =>
-                  onAnswerForm(answers, undefined, summaryLabel, steerPrompt)
+                  onAnswerForm(liveSession.form!, answers, summaryLabel, steerPrompt)
                 }
                 onSteer={(steerText) => onHandToAgent(steerText)}
               />
@@ -6573,7 +6530,7 @@ function QuestionFormCard({
     answers: Record<string, string | string[]>,
     summaryLabel: string,
     steerPrompt?: string,
-  ) => void;
+  ) => Promise<boolean>;
   onSteer: (steerText: string) => void;
 }) {
   const [internalSelected, setInternalSelected] = useState<Record<string, string | string[]>>({});
@@ -6593,9 +6550,10 @@ function QuestionFormCard({
     setInlineSteer("");
   }, [form.id]);
 
+  const visibleFields = visibleFormFields(form, selected);
   const isMulti =
     form.fields.length > 1 || form.fields.some((f) => f.type === "multiselect");
-  const selectedCount = Object.keys(selected).length;
+  const selectedCount = visibleFields.filter(f => (selected[f.key] ?? f.default) !== undefined).length;
   const hasSelections = selectedCount > 0;
   const cleanSteer = inlineSteer.trim();
 
@@ -6625,16 +6583,13 @@ function QuestionFormCard({
     }
     const next = { ...selected };
     if (field.type === "multiselect") {
-      const prevArr = Array.isArray(next[field.key]) ? (next[field.key] as string[]) : [];
+      const current = next[field.key] ?? field.default;
+      const prevArr = Array.isArray(current) ? current : [];
       const exists = prevArr.includes(optValue);
       const updated = exists
         ? prevArr.filter((x) => x !== optValue)
         : [...prevArr, optValue];
-      if (updated.length > 0) {
-        next[field.key] = updated;
-      } else {
-        delete next[field.key];
-      }
+      next[field.key] = updated;
     } else {
       if (next[field.key] === optValue) {
         delete next[field.key];
@@ -6652,8 +6607,6 @@ function QuestionFormCard({
         buildSummaryLabel(selected),
         cleanSteer || undefined,
       );
-      updateSelected({});
-      setInlineSteer("");
       return;
     }
     if (cleanSteer) {
@@ -6678,8 +6631,16 @@ function QuestionFormCard({
 
   return (
     <div className={containerCls}>
-      {form.fields.map((field, fIdx) => {
-        const curVal = selected[field.key];
+      {visibleFields.map((field, fIdx) => {
+        const curVal = selected[field.key] ?? field.default;
+        const options = field.type === "boolean"
+          ? [{ value: "true", label: "Yes", description: "" }, { value: "false", label: "No", description: "" }]
+          : field.options;
+        const isOption = (v: string) => options?.some(o => o.value === v);
+        const customValue = Array.isArray(curVal)
+          ? curVal.filter(v => !isOption(v)).join(", ")
+          : String(curVal ?? "");
+        const freeText = !options?.length || field.custom;
         return (
           <div key={field.key} className="space-y-2">
             <div className="flex items-center justify-between gap-2">
@@ -6704,12 +6665,27 @@ function QuestionFormCard({
                 {field.description}
               </p>
             )}
-            {field.options && field.options.length > 0 && (
+            {field.type === "external" && field.url && /^https?:\/\//i.test(field.url) && (
+              <a href={field.url} target="_blank" rel="noreferrer" className="underline">Open link</a>
+            )}
+            {freeText && field.type !== "external" && (
+              <input aria-label={field.title || field.key} placeholder="Type your answer"
+                type={field.type === "number" || field.type === "integer" ? "number" : "text"}
+                value={isOption(customValue) ? "" : customValue}
+                onChange={(e) => {
+                  const text = e.target.value;
+                  const choices = Array.isArray(curVal) ? curVal.filter(isOption) : [];
+                  updateSelected({ ...selected, [field.key]: field.type === "multiselect" ? [...choices, ...(text ? [text] : [])] : text });
+                }}
+                onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); handleSubmit(); } }}
+                className="w-full rounded border border-zinc-700 bg-zinc-900 px-3 py-2" />
+            )}
+            {options && options.length > 0 && (
               <div className={gridCls}>
-                {field.options.map((opt, idx) => {
+                {options.map((opt, idx) => {
                   const isPicked = Array.isArray(curVal)
                     ? curVal.includes(opt.value)
-                    : curVal === opt.value;
+                    : String(curVal ?? "") === opt.value;
                   return (
                     <button
                       key={opt.value}
@@ -6766,7 +6742,7 @@ function QuestionFormCard({
           placeholder={
             hasSelections
               ? "Add steer note to your selection (optional, Enter to submit)…"
-              : "Or steer agent / type custom answer instead (Enter to send)…"
+              : "Steer instead of answering (dismisses this question)…"
           }
           className="min-w-0 flex-1 rounded-lg border border-zinc-800 bg-zinc-900/90 px-3 py-1.5 text-[12px] sm:text-[13px] text-zinc-100 outline-none placeholder:text-zinc-500 focus:border-orange-500/70"
         />
@@ -6867,11 +6843,11 @@ function RowEditor({
   ) => void;
   onApprove: (decision?: "once" | "always" | "reject") => void;
   onAnswerForm: (
-    fieldKeyOrAnswers: string | Record<string, string | string[]>,
-    value?: string | string[],
-    label?: string,
+    form: OpenCodeFormRequest,
+    answers: Record<string, string | string[]>,
+    label: string,
     steerPrompt?: string,
-  ) => void;
+  ) => Promise<boolean>;
   onStartCountdown?: () => void;
   onMove?: (t: Task) => void;
   onDemote?: (t: Task) => void;
@@ -7476,7 +7452,7 @@ function RowEditor({
     scheduleFlush();
   };
 
-  const submitToAgent = () => {
+  const submitToAgent = async () => {
     clearTimeout(debRef.current);
     setQueued(false);
     metaLive.current = { ...metaLive.current, queued: false };
@@ -7508,15 +7484,7 @@ function RowEditor({
             summaryParts.push(opt?.label || val);
           }
         }
-        if (cleanReply) {
-          setPendingSteer({ text: cleanReply, sentAt: Date.now() });
-        }
-        onAnswerForm(
-          draftFormAnswers,
-          undefined,
-          summaryParts.join(" · ") || "answer",
-          cleanReply || undefined,
-        );
+        if (!await onAnswerForm(liveSession.form, draftFormAnswers, summaryParts.join(" · ") || "answer", cleanReply || undefined)) return;
         setDraftFormAnswers({});
         setReplyText("");
         clearTaskDraft(t.id, ["replyText"]);
@@ -8463,14 +8431,7 @@ function RowEditor({
                     variant="zen"
                     selectedByField={draftFormAnswers}
                     onSelectedChange={setDraftFormAnswers}
-                    onSubmitAnswers={(answers, summaryLabel, steerPrompt) => {
-                      if (steerPrompt) {
-                        setPendingSteer({ text: steerPrompt, sentAt: Date.now() });
-                      }
-                      onAnswerForm(answers, undefined, summaryLabel, steerPrompt);
-                      setDraftFormAnswers({});
-                      window.setTimeout(() => scrollThreadToBottom(true), 40);
-                    }}
+                    onSubmitAnswers={(answers, label, steer) => onAnswerForm(liveSession.form!, answers, label, steer)}
                     onSteer={(steerText) => {
                       setPendingSteer({ text: steerText, sentAt: Date.now() });
                       onHandToAgent(
@@ -8800,14 +8761,7 @@ function RowEditor({
                   variant="stage"
                   selectedByField={draftFormAnswers}
                   onSelectedChange={setDraftFormAnswers}
-                  onSubmitAnswers={(answers, summaryLabel, steerPrompt) => {
-                    if (steerPrompt) {
-                      setPendingSteer({ text: steerPrompt, sentAt: Date.now() });
-                    }
-                    onAnswerForm(answers, undefined, summaryLabel, steerPrompt);
-                    setDraftFormAnswers({});
-                    window.setTimeout(() => scrollThreadToBottom(true), 40);
-                  }}
+                  onSubmitAnswers={(answers, label, steer) => onAnswerForm(liveSession.form!, answers, label, steer)}
                   onSteer={(steerText) => {
                     setPendingSteer({ text: steerText, sentAt: Date.now() });
                     onHandToAgent(

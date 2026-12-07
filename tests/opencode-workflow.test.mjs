@@ -1,0 +1,69 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  createAndPromptOpenCodeSession, fetchOpenCodeSessionSummary, fetchOpenCodeSnapshot,
+  formAnswer, interruptOpenCodeSession, replyOpenCodeForm, replyOpenCodePermission,
+  sendOpenCodePrompt, switchOpenCodeSessionModel,
+} from '../src/opencode.ts';
+
+test('linked project question survives idle state and replies with typed values', async (t) => {
+  const session = { id: 'ses_check', location: { directory: '/test project' } };
+  const form = { id: 'form_check', sessionID: session.id, title: 'Review', fields: [
+    { key: 'name', type: 'string', required: true, custom: true },
+    { key: 'count', type: 'integer' },
+    { key: 'confirmed', type: 'boolean' },
+    { key: 'choices', type: 'multiselect' },
+    { key: 'extra', type: 'string', when: [{ key: 'confirmed', op: 'eq', value: true }] },
+  ] };
+  let pending = true;
+  let activeOK = true;
+  t.mock.method(globalThis, 'fetch', async (url, opts) => {
+    const { pathname, searchParams } = new URL(url, 'http://localhost');
+    if (pathname.endsWith('/reply')) {
+      assert.deepEqual(JSON.parse(opts.body).answer, { name: 'custom', count: 0, confirmed: false, choices: ['a', 'b'] });
+      pending = false;
+      return new Response(null, { status: 204 });
+    }
+    if (pathname.endsWith('/session')) return Response.json({ data: [session] });
+    if (pathname.endsWith('/active')) return Response.json({ data: pending ? {} : { ses_check: { type: 'running' } } }, { status: activeOK ? 200 : 503 });
+    const scoped = searchParams.get('location[directory]') === session.location.directory;
+    return Response.json({ data: pathname.endsWith('/form') && scoped && pending ? [form] : [] });
+  });
+  const read = () => fetchOpenCodeSnapshot(new Set([session.id]));
+  assert.equal((await read()).sessions[0].status, 'question');
+  assert.throws(() => formAnswer(form, {}), /Answer name/);
+  await replyOpenCodeForm(session.id, form.id, formAnswer(form, {
+    name: 'custom', count: '0', confirmed: 'false', choices: ['a', 'b'], extra: 'hidden',
+  }));
+  assert.equal((await read()).sessions[0].status, 'running');
+  activeOK = false;
+  assert.equal((await read()).connected, false);
+});
+
+
+test('daily session workflow uses the V2 routes', async (t) => {
+  const writes = [];
+  t.mock.method(globalThis, 'fetch', async (url, opts) => {
+    const path = new URL(url, 'http://localhost').pathname;
+    if (opts.method === 'POST') {
+      writes.push([path.split('/').pop(), opts.body && JSON.parse(opts.body)]);
+      return Response.json({ data: { id: 'ses_check' } });
+    }
+    let data = [];
+    if (path.endsWith('/command')) data = [{ name: 'review' }];
+    if (path.endsWith('/skill')) data = [{ id: 'guide', name: 'guide' }];
+    if (path.endsWith('/message')) data = [{ type: 'assistant', content: [{ type: 'text', text: 'Ready' }] }];
+    return Response.json({ data });
+  });
+  const id = await createAndPromptOpenCodeSession({ directory: '/test', promptText: 'Start' });
+  await switchOpenCodeSessionModel(id, 'test/model');
+  await sendOpenCodePrompt(id, '/review changes');
+  await sendOpenCodePrompt(id, 'Use @guide');
+  await replyOpenCodePermission(id, 'request', 'once');
+  await interruptOpenCodeSession(id);
+  assert.deepEqual(writes.map(([route]) => route), ['session', 'prompt', 'model', 'command', 'prompt', 'reply', 'interrupt']);
+  assert.equal(writes[3][1].name, 'review');
+  assert.deepEqual(writes[4][1].skills, [{ id: 'guide' }]);
+  assert.equal(writes[5][1].decision, 'once');
+  assert.equal((await fetchOpenCodeSessionSummary(id)).lastAssistantText, 'Ready');
+});
