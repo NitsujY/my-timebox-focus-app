@@ -2554,14 +2554,14 @@ async function pollAssistantReply(
   base: string,
   srv: OpenCodeServer,
   sessionId: string,
-  timeoutMs = 22_000,
+  timeoutMs = 60_000,
 ): Promise<string> {
   const pollStart = Date.now();
   let latestText = "";
   while (Date.now() - pollStart < timeoutMs) {
     await new Promise((r) => setTimeout(r, 700));
     const [msgRes, actRes] = await Promise.all([
-      fetch(`${base}/session/${sessionId}/message?limit=8`, {
+      fetch(`${base}/session/${sessionId}/message?limit=12`, {
         headers: buildServerHeaders(srv),
       }),
       fetch(`${base}/session/active`, {
@@ -2579,10 +2579,12 @@ async function pollAssistantReply(
     const msgs = (json.data ?? []) as Array<{
       type?: string;
       text?: string;
+      error?: { message?: string };
       content?: Array<{ type?: string; text?: string }>;
     }>;
-    const assistant = msgs.find((m) => m.type === "assistant");
-    if (assistant) {
+    const assistantMsgs = msgs.filter((m) => m.type === "assistant");
+    const errMsg = assistantMsgs.find((m) => m.error?.message?.trim())?.error?.message?.trim();
+    for (const assistant of assistantMsgs) {
       const text =
         assistant.text ||
         assistant.content
@@ -2593,10 +2595,11 @@ async function pollAssistantReply(
         "";
       if (text.trim()) {
         latestText = text.trim();
-        if (!isStillRunning && /\[[\s\S]*\]/.test(latestText)) {
-          return latestText;
-        }
+        break;
       }
+    }
+    if (errMsg && !isStillRunning && !latestText) {
+      throw new Error(errMsg);
     }
     if (!isStillRunning && latestText) {
       return latestText;
@@ -2641,9 +2644,18 @@ export async function fetchAssignedJiraIssues(opts?: {
     opts?.jql?.trim() ||
     "assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC";
 
-  const promptText = `Use the Atlassian Jira MCP tools (in execute: search for atlassian JQL / getAccessibleAtlassianResources / searchJiraIssuesUsingJql) to fetch Jira issues matching this JQL:
-${jql}
-(Limit to 15 issues).
+  const promptText = `Fetch Jira issues matching this JQL using Atlassian MCP in a single \`execute\` call:
+\`\`\`js
+await search({ namespace: "atlassian", query: "searchJiraIssuesUsingJql" });
+const res = await tools.atlassian.getAccessibleAtlassianResources({});
+const resources = res?.data?.resources ?? res?.resources ?? [];
+const cloudId = resources[0]?.cloudId;
+return await tools.atlassian.searchJiraIssuesUsingJql({
+  cloudId,
+  jql: ${JSON.stringify(jql)},
+  maxResults: 15,
+});
+\`\`\`
 Return ONLY a raw JSON array (no markdown prose outside JSON) where each item has:
 [
   {
@@ -2666,7 +2678,7 @@ Return ONLY a raw JSON array (no markdown prose outside JSON) where each item ha
       modelKey: srv.defaultModel || cfg.defaultModel,
     });
 
-    const reply = await pollAssistantReply(base, srv, sessionId, 24_000);
+    const reply = await pollAssistantReply(base, srv, sessionId, 60_000);
     void deleteOpenCodeSession(sessionId, srv.id);
 
     const match = reply.match(/\[[\s\S]*\]/);
@@ -2771,8 +2783,11 @@ export async function syncSessionToJiraIssue(opts: {
       serverId: srv.id,
       modelKey: srv.defaultModel || cfg.defaultModel,
     });
-    await pollAssistantReply(base, srv, helperSid, 18_000);
+    const reply = await pollAssistantReply(base, srv, helperSid, 45_000);
     void deleteOpenCodeSession(helperSid, srv.id);
+    if (!reply) {
+      return { ok: false, error: "Timed out waiting for Atlassian MCP response from OpenCode." };
+    }
     return { ok: true };
   } catch (e) {
     if (helperSid) void deleteOpenCodeSession(helperSid, srv.id);
