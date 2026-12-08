@@ -417,6 +417,14 @@ export default function App() {
   const [ignoredOcIds, setIgnoredOcIds] = useState<string[]>(() =>
     load("tb_ignored_oc", []),
   );
+  const [ignoredJiraKeys, setIgnoredJiraKeys] = useState<string[]>(() =>
+    load("tb_ignored_jira_keys", []),
+  );
+  const [jiraLoading, setJiraLoading] = useState(false);
+  const [jiraData, setJiraData] = useState<JiraPullResult | null>(() =>
+    loadCachedJiraIssues(),
+  );
+  const jiraAutoFetchedRef = useRef(false);
 
   // Poll configured OpenCode servers every 3s + listen to SSE `/event` on default server
   const pollNumber = useRef(0);
@@ -1676,15 +1684,119 @@ export default function App() {
     return s;
   }, [tasks, sessions, ignoredOcIds]);
 
+  const runJiraPull = useCallback(async () => {
+    setJiraLoading(true);
+    try {
+      const res = await fetchAssignedJiraIssues({
+        serverId: ocConfig.defaultServerId,
+        liveSessions: ocSessions,
+        availableRepos: ocProjectsByServer?.[ocConfig.defaultServerId],
+      });
+      setJiraData(res);
+    } catch {
+      /* ignore */
+    } finally {
+      setJiraLoading(false);
+    }
+  }, [ocConfig.defaultServerId, ocSessions, ocProjectsByServer]);
+
+  const runJiraPullRef = useRef(runJiraPull);
+  runJiraPullRef.current = runJiraPull;
+
+  useEffect(() => {
+    if (!ocConnected || jiraAutoFetchedRef.current || jiraLoading) return;
+    const isStale = !jiraData || Date.now() - jiraData.fetchedAt > 30 * 60_000;
+    if (!isStale) return;
+    jiraAutoFetchedRef.current = true;
+    void runJiraPullRef.current();
+  }, [ocConnected, jiraLoading, jiraData]);
+
+  const linkedJiraKeys = useMemo(() => {
+    const set = new Set<string>(ignoredJiraKeys.map((k) => k.toUpperCase()));
+    for (const t of tasks) {
+      const m = parseTaskDescription(t.description);
+      const key = (m.jira || extractJiraKey(t.content) || "").toUpperCase();
+      if (key) set.add(key);
+    }
+    return set;
+  }, [tasks, ignoredJiraKeys]);
+
+  const unlinkedJiraIssues = useMemo(() => {
+    const raw = jiraData?.issues ?? [];
+    return raw
+      .filter((issue) => !linkedJiraKeys.has(issue.key.toUpperCase()))
+      .map((issue) => {
+        const liveMatches = findMatchingSessionsForJira(issue.key, ocSessions);
+        const allMatched = Array.from(
+          new Set([...(issue.matchedSessionIds ?? []), ...liveMatches.map((s) => s.id)]),
+        );
+        const unlinkedMatchedIds = allMatched.filter((sid) => !linkedSessionIds.has(sid));
+        return { issue, matchedSessionIds: unlinkedMatchedIds };
+      });
+  }, [jiraData, linkedJiraKeys, ocSessions, linkedSessionIds]);
+
+  const jiraMatchedSessionIds = useMemo(() => {
+    const s = new Set<string>();
+    for (const item of unlinkedJiraIssues) {
+      for (const sid of item.matchedSessionIds) s.add(sid);
+    }
+    return s;
+  }, [unlinkedJiraIssues]);
+
   const unlinkedOcSessions = useMemo(
     () =>
       ocSessions.filter(
         (s) =>
           !linkedSessionIds.has(s.id) &&
+          !jiraMatchedSessionIds.has(s.id) &&
           Date.now() - s.updatedAt < 24 * 3600_000,
       ),
-    [ocSessions, linkedSessionIds],
+    [ocSessions, linkedSessionIds, jiraMatchedSessionIds],
   );
+
+  const trackJiraIssue = useCallback(
+    (issue: JiraAssignedIssue, matchedSessionIds: string[], targetRole: "focus" | "backlog") => {
+      const title = `[${issue.key}] ${issue.summary}`;
+      const noteParts = [issue.url, issue.description].filter(Boolean);
+      const serverId = ocConfig.defaultServerId;
+      const srvModels = ocModelsByServer[serverId] ?? [];
+      const discoveredNodeDefault = srvModels.find((m) => m.isDefault)?.key;
+      const targetSrv = ocConfig.servers.find((s) => s.id === serverId);
+      const resolvedModel = targetSrv?.defaultModel || discoveredNodeDefault;
+      void addTask(title, targetRole === "backlog" ? roles.backlog : roles.focus, {
+        jira: issue.key,
+        repo: issue.suggestedRepo || undefined,
+        server: serverId,
+        model: resolvedModel || undefined,
+        note: noteParts.join("\n"),
+        prompt: `Work on Jira issue ${issue.key}: ${issue.summary}`,
+        sessions: matchedSessionIds,
+        mode: "save",
+        targetRole,
+      });
+      if (matchedSessionIds.length > 0) {
+        void syncSessionToJiraIssue({
+          jiraKey: issue.key,
+          sessionID: matchedSessionIds[0],
+          sessionTitle: title,
+          serverId,
+          repo: issue.suggestedRepo,
+        });
+      }
+      showToast(`Tracked ${issue.key} in ${targetRole === "backlog" ? "Backlog" : "Focus"}`);
+    },
+    [ocConfig.defaultServerId, ocConfig.servers, ocModelsByServer, addTask, roles.backlog, roles.focus, showToast],
+  );
+
+  const ignoreJiraIssue = useCallback((jiraKey: string) => {
+    const clean = jiraKey.toUpperCase();
+    setIgnoredJiraKeys((prev) => {
+      if (prev.includes(clean)) return prev;
+      const next = [...prev, clean];
+      save("tb_ignored_jira_keys", next);
+      return next;
+    });
+  }, []);
 
   const launchingQueueRef = useRef<Set<string>>(new Set());
   const queueFailCooldownRef = useRef<Map<string, number>>(new Map());
@@ -2406,6 +2518,12 @@ export default function App() {
             onRefreshProjects={refreshProjectsForServer}
             defaultServerId={ocConfig.defaultServerId}
             ocSessions={ocSessions}
+            unlinkedJiraIssues={unlinkedJiraIssues}
+            jiraLoading={jiraLoading}
+            jiraError={jiraData?.error}
+            onRefreshJira={() => void runJiraPull()}
+            onTrackJiraIssue={(issue, matchedIds) => trackJiraIssue(issue, matchedIds, "backlog")}
+            onIgnoreJiraIssue={ignoreJiraIssue}
             onOpenOcSettings={() => setView("settings")}
             humanSecBy={humanSecBy}
             agentSecBy={agentSecBy}
@@ -2475,6 +2593,12 @@ export default function App() {
             defaultServerId={ocConfig.defaultServerId}
             ocSessions={ocSessions}
             unlinkedOcSessions={unlinkedOcSessions}
+            unlinkedJiraIssues={unlinkedJiraIssues}
+            jiraLoading={jiraLoading}
+            jiraError={jiraData?.error}
+            onRefreshJira={() => void runJiraPull()}
+            onTrackJiraIssue={(issue, matchedIds) => trackJiraIssue(issue, matchedIds, "focus")}
+            onIgnoreJiraIssue={ignoreJiraIssue}
             queuedTasks={queuedForAgentTasks}
             autoRunQueued={ocConfig.autoRunQueued}
             onRunQueued={() => void runQueuedTasks()}
@@ -2775,257 +2899,122 @@ type AddExtra = {
   targetRole?: Role;
 };
 
-function JiraPullStage({
-  data,
+type UnlinkedJiraItem = {
+  issue: JiraAssignedIssue;
+  matchedSessionIds: string[];
+};
+
+function UnlinkedJiraSection({
+  items,
   loading,
-  allTasks,
-  ocSessions,
-  defaultServerId,
+  error,
   onRefresh,
-  onPullIssue,
-  onSelectExistingTask,
-  onLinkSessionToExisting,
-  onClose,
+  onTrack,
+  onIgnore,
 }: {
-  data: JiraPullResult | null;
+  items: UnlinkedJiraItem[];
   loading: boolean;
-  allTasks: Task[];
-  ocSessions: OpenCodeLiveSession[];
-  defaultServerId: string;
+  error?: string;
   onRefresh: () => void;
-  onPullIssue: (
-    issue: JiraAssignedIssue,
-    target: "focus" | "backlog" | "agent",
-    matchedSessionIds: string[],
-  ) => void;
-  onSelectExistingTask: (taskId: string) => void;
-  onLinkSessionToExisting: (task: Task, sessionId: string, jiraKey: string) => void;
-  onClose?: () => void;
+  onTrack: (issue: JiraAssignedIssue, matchedSessionIds: string[]) => void;
+  onIgnore: (jiraKey: string) => void;
 }) {
-  const issues = data?.issues ?? [];
-
-  const findExistingTask = (jiraKey: string): Task | undefined => {
-    const clean = jiraKey.toUpperCase();
-    return allTasks.find((t) => {
-      const m = parseTaskDescription(t.description);
-      const k = (m.jira || extractJiraKey(t.content) || "").toUpperCase();
-      return k === clean;
-    });
-  };
-
   return (
-    <div className="rounded-xl border border-zinc-800/90 bg-zinc-950 p-5 space-y-4 shadow-sm flex-1 flex flex-col justify-between">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/80 pb-3 font-mono text-[11px]">
-        <div className="flex items-center gap-2">
-          <span className="h-2 w-2 rounded-full bg-blue-400 animate-pulse" />
-          <span className="font-semibold uppercase tracking-wider text-blue-400">
-            🎫 Assigned Jira Issues ({issues.length})
-          </span>
-        </div>
-        <div className="flex items-center gap-2">
-          <span className="text-zinc-500">
-            {loading
-              ? `● querying Atlassian MCP on ${data?.serverName || defaultServerId}…`
-              : data?.serverName
-                ? `via ${data.serverName} MCP`
-                : "assignee = currentUser()"}
-          </span>
-          <button
-            type="button"
-            onClick={onRefresh}
-            disabled={loading}
-            title="Refresh assigned Jira tickets via OpenCode Atlassian MCP"
-            className="rounded border border-zinc-800 bg-zinc-900 px-2 py-0.5 text-[10px] text-zinc-300 hover:border-zinc-700 hover:text-zinc-100 disabled:opacity-50"
-          >
-            {loading ? "Syncing…" : "⟲ Refresh"}
-          </button>
-          {onClose && (
-            <button
-              type="button"
-              onClick={onClose}
-              title="Close Jira panel (Esc)"
-              className="rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 text-[10px] text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
-            >
-              ✕ Esc
-            </button>
-          )}
-        </div>
+    <section className="border-t border-zinc-900 pt-2">
+      <div className="mb-1 flex items-center justify-between px-1">
+        <p className="text-[11px] text-zinc-500">
+          Unlinked Jira{items.length > 0 ? ` (${items.length})` : ""}
+        </p>
+        <button
+          type="button"
+          onClick={onRefresh}
+          disabled={loading}
+          title="Refresh assigned Jira tickets via OpenCode Atlassian MCP"
+          className="font-mono text-[10px] text-zinc-500 hover:text-zinc-300 disabled:opacity-50"
+        >
+          {loading ? "Syncing…" : "⟲"}
+        </button>
       </div>
-
-      {data?.error && (
-        <div className="rounded-lg border border-amber-500/30 bg-amber-950/30 px-3.5 py-2.5 text-[12px] text-amber-300">
-          {data.error}
-        </div>
+      {error && (
+        <p className="mb-1 px-1 text-[10.5px] text-amber-400/90 truncate" title={error}>
+          {error}
+        </p>
       )}
-
-      {loading && issues.length === 0 ? (
-        <div className="py-12 text-center font-mono text-[12px] text-zinc-500 space-y-1.5">
-          <p className="text-zinc-300">
-            ● Fetching Jira issues where <code className="text-blue-300">assignee = currentUser()</code>…
-          </p>
-          <p className="text-[11px] text-zinc-600">
-            OpenCode is calling Atlassian MCP and matching active sessions by ticket key.
-          </p>
-        </div>
-      ) : issues.length === 0 ? (
-        <div className="py-10 text-center text-[13px] text-zinc-500 space-y-3">
-          <p>No open Jira issues loaded yet.</p>
-          <button
-            type="button"
-            onClick={onRefresh}
-            disabled={loading}
-            className="rounded-md bg-orange-600 px-3.5 py-1.5 text-[12px] font-medium text-white hover:bg-orange-500 disabled:opacity-50"
-          >
-            🎫 Fetch My Assigned Jira Issues
-          </button>
-        </div>
-      ) : (
-        <div className="flex-1 min-h-0 overflow-y-auto pr-1 [scrollbar-width:thin] [scrollbar-color:rgba(113,113,122,0.3)_transparent]">
-          <ul className="space-y-2.5">
-            {issues.map((issue) => {
-              const existingTask = findExistingTask(issue.key);
-              const existingMeta = existingTask
-                ? parseTaskDescription(existingTask.description)
-                : null;
-              const liveMatches = findMatchingSessionsForJira(issue.key, ocSessions);
-              const matchedIds = Array.from(
-                new Set([
-                  ...(issue.matchedSessionIds ?? []),
-                  ...liveMatches.map((s) => s.id),
-                ]),
-              );
-              const unlinkedMatch = existingTask
-                ? matchedIds.find((sid) => !existingMeta?.sessions.includes(sid))
-                : undefined;
-
-              return (
-                <li
-                  key={issue.key}
-                  className="group flex flex-col gap-2 rounded-lg border border-zinc-800/80 bg-zinc-900/40 p-3.5 transition-colors hover:border-zinc-700 hover:bg-zinc-900/70"
+      {items.length > 0 && (
+        <ul className="space-y-0.5">
+          {items.slice(0, 6).map(({ issue, matchedSessionIds }) => (
+            <li
+              key={issue.key}
+              className="flex min-h-7 items-center justify-between gap-2 rounded px-1.5 text-[12px] text-zinc-400 hover:bg-zinc-900"
+            >
+              <div className="flex min-w-0 items-center gap-1.5">
+                <span
+                  className={`h-1.5 w-1.5 shrink-0 rounded-full bg-blue-400 ${
+                    loading ? "animate-pulse" : ""
+                  }`}
+                />
+                {issue.url ? (
+                  <a
+                    href={issue.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="shrink-0 font-mono text-[10.5px] text-blue-300 hover:underline"
+                    title={`Open ${issue.key} in Jira (${issue.status})`}
+                  >
+                    {issue.key}
+                  </a>
+                ) : (
+                  <span
+                    className="shrink-0 font-mono text-[10.5px] text-blue-300"
+                    title={issue.status}
+                  >
+                    {issue.key}
+                  </span>
+                )}
+                {matchedSessionIds.length > 0 && (
+                  <span
+                    className="shrink-0 text-[10px] text-orange-400"
+                    title={`Matches unlinked OpenCode session ${matchedSessionIds[0].slice(0, 10)}`}
+                  >
+                    🔗
+                  </span>
+                )}
+                <span className="truncate text-zinc-300" title={issue.summary}>
+                  {issue.summary}
+                </span>
+                {issue.suggestedRepo && (
+                  <span className="shrink-0 font-mono text-[10px] text-zinc-600">
+                    {shortRepo(issue.suggestedRepo)}
+                  </span>
+                )}
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => onTrack(issue, matchedSessionIds)}
+                  className="text-[11px] text-zinc-400 hover:text-orange-500"
+                  title={
+                    matchedSessionIds.length > 0
+                      ? `Create task for ${issue.key} and link matching OpenCode session`
+                      : `Create task for ${issue.key}`
+                  }
                 >
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="min-w-0 space-y-1.5">
-                      <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
-                        {issue.url ? (
-                          <a
-                            href={issue.url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="rounded border border-blue-500/40 bg-blue-950/50 px-1.5 py-0.5 font-semibold text-blue-300 hover:border-blue-400"
-                            title="Open issue in Jira"
-                          >
-                            {issue.key} ↗
-                          </a>
-                        ) : (
-                          <span className="rounded border border-blue-500/40 bg-blue-950/50 px-1.5 py-0.5 font-semibold text-blue-300">
-                            {issue.key}
-                          </span>
-                        )}
-                        <span className="rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 text-zinc-300">
-                          {issue.status}
-                        </span>
-                        {issue.priority && (
-                          <span className="rounded border border-zinc-800 bg-zinc-900/80 px-1.5 py-0.5 text-zinc-400">
-                            {issue.priority}
-                          </span>
-                        )}
-                        {issue.suggestedRepo && (
-                          <span className="rounded border border-zinc-800 bg-zinc-900/80 px-1.5 py-0.5 text-zinc-400">
-                            @{shortRepo(issue.suggestedRepo)}
-                          </span>
-                        )}
-                        {matchedIds.map((sid) => {
-                          const live = ocSessions.find((s) => s.id === sid);
-                          return (
-                            <span
-                              key={sid}
-                              className="inline-flex items-center gap-1 rounded border border-orange-500/40 bg-orange-950/40 px-1.5 py-0.5 text-orange-300"
-                              title={
-                                live
-                                  ? `Matched OpenCode session: ${live.title} (${live.serverId})`
-                                  : `Matched OpenCode session ${sid}`
-                              }
-                            >
-                              🔗 {sid.slice(0, 10)}
-                              {live ? ` · ${live.serverId}` : ""}
-                            </span>
-                          );
-                        })}
-                      </div>
-                      <p className="text-[14px] font-medium leading-snug text-zinc-100">
-                        {issue.summary}
-                      </p>
-                      {issue.description && (
-                        <p className="line-clamp-2 text-[12px] text-zinc-400">
-                          {issue.description}
-                        </p>
-                      )}
-                    </div>
-
-                    <div className="flex shrink-0 flex-wrap items-center gap-1.5 pt-0.5 font-mono text-[11px]">
-                      {existingTask ? (
-                        <>
-                          {unlinkedMatch && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                onLinkSessionToExisting(existingTask, unlinkedMatch, issue.key)
-                              }
-                              title={`Link session ${unlinkedMatch} to this task and Jira ticket`}
-                              className="rounded border border-orange-500/50 bg-orange-950/60 px-2.5 py-1 font-medium text-orange-300 hover:border-orange-500"
-                            >
-                              🔗 Link {unlinkedMatch.slice(0, 8)}
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => onSelectExistingTask(existingTask.id)}
-                            className="rounded border border-emerald-500/40 bg-emerald-950/40 px-2.5 py-1 text-emerald-300 hover:border-emerald-400"
-                          >
-                            ✓ Open Task
-                          </button>
-                        </>
-                      ) : (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => onPullIssue(issue, "agent", matchedIds)}
-                            title={
-                              matchedIds.length > 0
-                                ? `Pull into Focus and link session ${matchedIds[0].slice(0, 10)}`
-                                : `Pull into Focus and start OpenCode agent on ${defaultServerId}`
-                            }
-                            className="rounded border border-orange-500/50 bg-orange-950/60 px-2.5 py-1 font-medium text-orange-300 hover:border-orange-500 hover:bg-orange-900/80"
-                          >
-                            {matchedIds.length > 0 ? "🔗 Pull & Link" : "◈ Run Agent"}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => onPullIssue(issue, "focus", matchedIds)}
-                            title="Pull into Focus queue"
-                            className="rounded border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-zinc-300 hover:border-zinc-700 hover:text-zinc-100"
-                          >
-                            🎯 Focus
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => onPullIssue(issue, "backlog", matchedIds)}
-                            title="Add to Backlog queue"
-                            className="rounded border border-zinc-800 bg-zinc-900 px-2 py-1 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
-                          >
-                            ＋ Backlog
-                          </button>
-                        </>
-                      )}
-                    </div>
-                  </div>
-                </li>
-              );
-            })}
-          </ul>
-        </div>
+                  ＋ Track
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onIgnore(issue.key)}
+                  className="px-1 text-[11px] text-zinc-600 hover:text-zinc-400"
+                  title="Hide this Jira ticket from Unlinked list"
+                >
+                  ×
+                </button>
+              </div>
+            </li>
+          ))}
+        </ul>
       )}
-    </div>
+    </section>
   );
 }
 
@@ -3301,6 +3290,12 @@ function FocusView({
   defaultServerId,
   ocSessions,
   unlinkedOcSessions,
+  unlinkedJiraIssues,
+  jiraLoading,
+  jiraError,
+  onRefreshJira,
+  onTrackJiraIssue,
+  onIgnoreJiraIssue,
   queuedTasks,
   autoRunQueued,
   onRunQueued,
@@ -3352,6 +3347,12 @@ function FocusView({
   defaultServerId: string;
   ocSessions: OpenCodeLiveSession[];
   unlinkedOcSessions: OpenCodeLiveSession[];
+  unlinkedJiraIssues: UnlinkedJiraItem[];
+  jiraLoading: boolean;
+  jiraError?: string;
+  onRefreshJira: () => void;
+  onTrackJiraIssue: (issue: JiraAssignedIssue, matchedSessionIds: string[]) => void;
+  onIgnoreJiraIssue: (jiraKey: string) => void;
   queuedTasks: Task[];
   autoRunQueued: boolean;
   onRunQueued: () => void;
@@ -3400,10 +3401,6 @@ function FocusView({
   const [triageLoading, setTriageLoading] = useState(false);
   const [triageData, setTriageData] = useState<TriageResult | null>(null);
 
-  const [jiraOpen, setJiraOpen] = useState(false);
-  const [jiraLoading, setJiraLoading] = useState(false);
-  const [jiraData, setJiraData] = useState<JiraPullResult | null>(() => loadCachedJiraIssues());
-
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
     const saved = Number(load("tb_sidebar_width", 340));
     return saved >= 240 && saved <= 760 ? saved : 340;
@@ -3425,77 +3422,6 @@ function FocusView({
   useEffect(() => {
     if (expandedId) setSelectedId(expandedId);
   }, [expandedId]);
-
-  const runJiraPull = useCallback(async () => {
-    setJiraLoading(true);
-    try {
-      const res = await fetchAssignedJiraIssues({
-        serverId: defaultServerId,
-        liveSessions: ocSessions,
-        availableRepos: ocProjectsByServer?.[defaultServerId],
-      });
-      setJiraData(res);
-    } catch {
-      /* ignore */
-    } finally {
-      setJiraLoading(false);
-    }
-  }, [defaultServerId, ocSessions, ocProjectsByServer]);
-
-  const handlePullJiraIssue = (
-    issue: JiraAssignedIssue,
-    target: "focus" | "backlog" | "agent",
-    matchedSessionIds: string[],
-  ) => {
-    const title = `[${issue.key}] ${issue.summary}`;
-    const noteParts = [issue.url, issue.description].filter(Boolean);
-    const hasMatchedSession = matchedSessionIds.length > 0;
-    const srvModels = ocModelsByServer[defaultServerId] ?? [];
-    const discoveredNodeDefault = srvModels.find((m) => m.isDefault)?.key;
-    const targetSrv = ocServers.find((s) => s.id === defaultServerId);
-    const resolvedModel = targetSrv?.defaultModel || discoveredNodeDefault;
-    onAdd(title, target === "backlog" ? undefined : focusId, {
-      jira: issue.key,
-      repo: issue.suggestedRepo || undefined,
-      server: defaultServerId,
-      model: resolvedModel || undefined,
-      note: noteParts.join("\n"),
-      prompt: `Work on Jira issue ${issue.key}: ${issue.summary}`,
-      sessions: matchedSessionIds,
-      mode: target === "agent" && !hasMatchedSession ? "agent" : "save",
-      targetRole: target === "backlog" ? "backlog" : "focus",
-    });
-    if (hasMatchedSession) {
-      void syncSessionToJiraIssue({
-        jiraKey: issue.key,
-        sessionID: matchedSessionIds[0],
-        sessionTitle: title,
-        serverId: defaultServerId,
-        repo: issue.suggestedRepo,
-      });
-    }
-  };
-
-  const handleLinkJiraSessionToExisting = (task: Task, sessionId: string, jiraKey: string) => {
-    const meta = parseTaskDescription(task.description);
-    const nextSessions = Array.from(new Set([...meta.sessions, sessionId]));
-    const picked = ocSessions.find((s) => s.id === sessionId);
-    const nextDesc = formatTaskDescription({
-      ...meta,
-      jira: meta.jira || jiraKey,
-      server: picked?.serverId || meta.server || defaultServerId,
-      repo: meta.repo || picked?.repoShort || "",
-      sessions: nextSessions,
-    });
-    void onUpdate(task.id, { description: nextDesc });
-    void syncSessionToJiraIssue({
-      jiraKey,
-      sessionID: sessionId,
-      sessionTitle: task.content,
-      serverId: picked?.serverId || meta.server || defaultServerId,
-      repo: meta.repo || picked?.repoShort,
-    });
-  };
 
   const runTriage = useCallback(async () => {
     if (backlogTasks.length === 0) return;
@@ -3683,7 +3609,6 @@ function FocusView({
 
   const selectTask = (id: string, openMobile = false) => {
     setTriageOpen(false);
-    setJiraOpen(false);
     setSelectedId(id);
     if (expandedId !== id) onToggle(id);
     if (openMobile) setMobileShowStage(true);
@@ -4087,24 +4012,10 @@ function FocusView({
                 </span>
               </div>
               <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setTriageOpen(false);
-                    setJiraOpen(true);
-                    setMobileShowStage(true);
-                    if (!jiraData?.issues?.length && !jiraLoading) void runJiraPull();
-                  }}
-                  className="inline-flex items-center gap-1 rounded border border-blue-500/40 bg-zinc-900/80 px-1.5 py-0.5 font-mono text-[10px] font-medium text-blue-400 hover:border-blue-500 hover:text-blue-300"
-                  title="Pull assigned Jira issues via Atlassian MCP"
-                >
-                  🎫 Jira
-                </button>
                 {backlogTasks.length > 0 && (
                   <button
                     type="button"
                     onClick={() => {
-                      setJiraOpen(false);
                       setTriageOpen(true);
                       setMobileShowStage(true);
                       if (!triageData && !triageLoading) void runTriage();
@@ -4246,6 +4157,15 @@ function FocusView({
               </ul>
             </section>
           )}
+
+          <UnlinkedJiraSection
+            items={unlinkedJiraIssues}
+            loading={jiraLoading}
+            error={jiraError}
+            onRefresh={onRefreshJira}
+            onTrack={onTrackJiraIssue}
+            onIgnore={onIgnoreJiraIssue}
+          />
         </aside>
 
         {/* DRAGGABLE RESIZE HANDLE (Desktop md+) */}
@@ -4272,16 +4192,15 @@ function FocusView({
         {/* RIGHT MAIN STAGE WORKSPACE */}
         <div
           className={`min-w-0 flex-1 min-h-0 flex flex-col md:h-full ${
-            mobileShowStage && (selectedTask || triageOpen || jiraOpen) ? "block" : "hidden md:flex"
+            mobileShowStage && (selectedTask || triageOpen) ? "block" : "hidden md:flex"
           }`}
         >
-          {mobileShowStage && (selectedTask || triageOpen || jiraOpen) && (
+          {mobileShowStage && (selectedTask || triageOpen) && (
             <button
               type="button"
               onClick={() => {
                 setMobileShowStage(false);
                 setTriageOpen(false);
-                setJiraOpen(false);
               }}
               className="mb-2 inline-flex items-center gap-1.5 text-[12px] font-medium text-orange-400 md:hidden"
             >
@@ -4290,23 +4209,7 @@ function FocusView({
             </button>
           )}
 
-          {jiraOpen ? (
-            <JiraPullStage
-              data={jiraData}
-              loading={jiraLoading}
-              allTasks={[...focusTasks, ...bufferTasks, ...backlogTasks]}
-              ocSessions={ocSessions}
-              defaultServerId={defaultServerId}
-              onRefresh={runJiraPull}
-              onPullIssue={handlePullJiraIssue}
-              onSelectExistingTask={(taskId) => {
-                setJiraOpen(false);
-                selectTask(taskId, true);
-              }}
-              onLinkSessionToExisting={handleLinkJiraSessionToExisting}
-              onClose={() => setJiraOpen(false)}
-            />
-          ) : triageOpen && backlogTasks.length > 0 ? (
+          {triageOpen && backlogTasks.length > 0 ? (
             <TriageStage
               suggestions={triageData?.suggestions ?? []}
               loading={triageLoading}
@@ -4445,6 +4348,12 @@ function BacklogView({
   onRefreshProjects,
   defaultServerId,
   ocSessions,
+  unlinkedJiraIssues,
+  jiraLoading,
+  jiraError,
+  onRefreshJira,
+  onTrackJiraIssue,
+  onIgnoreJiraIssue,
   onOpenOcSettings,
   humanSecBy,
   agentSecBy,
@@ -4484,6 +4393,12 @@ function BacklogView({
   onRefreshProjects?: (serverId: string) => Promise<unknown>;
   defaultServerId: string;
   ocSessions: OpenCodeLiveSession[];
+  unlinkedJiraIssues: UnlinkedJiraItem[];
+  jiraLoading: boolean;
+  jiraError?: string;
+  onRefreshJira: () => void;
+  onTrackJiraIssue: (issue: JiraAssignedIssue, matchedSessionIds: string[]) => void;
+  onIgnoreJiraIssue: (jiraKey: string) => void;
   onOpenOcSettings: () => void;
   humanSecBy: Record<string, number>;
   agentSecBy: Record<string, number>;
@@ -4538,89 +4453,11 @@ function BacklogView({
   const [triageLoading, setTriageLoading] = useState(false);
   const [triageData, setTriageData] = useState<TriageResult | null>(null);
 
-  const [jiraOpen, setJiraOpen] = useState(false);
-  const [jiraLoading, setJiraLoading] = useState(false);
-  const [jiraData, setJiraData] = useState<JiraPullResult | null>(() => loadCachedJiraIssues());
-
   useEffect(() => {
     if (expandedId && backlogTasks.some((t) => t.id === expandedId)) {
       setSelectedId(expandedId);
     }
   }, [expandedId, backlogTasks]);
-
-  const runJiraPull = useCallback(async () => {
-    setJiraLoading(true);
-    try {
-      const res = await fetchAssignedJiraIssues({
-        serverId: defaultServerId,
-        liveSessions: ocSessions,
-        availableRepos: ocProjectsByServer?.[defaultServerId],
-      });
-      setJiraData(res);
-    } catch {
-      /* ignore */
-    } finally {
-      setJiraLoading(false);
-    }
-  }, [defaultServerId, ocSessions, ocProjectsByServer]);
-
-  const handlePullJiraIssue = (
-    issue: JiraAssignedIssue,
-    target: "focus" | "backlog" | "agent",
-    matchedSessionIds: string[],
-  ) => {
-    const title = `[${issue.key}] ${issue.summary}`;
-    const noteParts = [issue.url, issue.description].filter(Boolean);
-    const hasMatchedSession = matchedSessionIds.length > 0;
-    const srvModels = ocModelsByServer[defaultServerId] ?? [];
-    const discoveredNodeDefault = srvModels.find((m) => m.isDefault)?.key;
-    const targetSrv = ocServers.find((s) => s.id === defaultServerId);
-    const resolvedModel = targetSrv?.defaultModel || discoveredNodeDefault;
-    onAdd(
-      title,
-      {
-        jira: issue.key,
-        repo: issue.suggestedRepo || undefined,
-        server: defaultServerId,
-        model: resolvedModel || undefined,
-        note: noteParts.join("\n"),
-        prompt: `Work on Jira issue ${issue.key}: ${issue.summary}`,
-        sessions: matchedSessionIds,
-        mode: target === "agent" && !hasMatchedSession ? "agent" : "save",
-        targetRole: target === "backlog" ? "backlog" : "focus",
-      },
-    );
-    if (hasMatchedSession) {
-      void syncSessionToJiraIssue({
-        jiraKey: issue.key,
-        sessionID: matchedSessionIds[0],
-        sessionTitle: title,
-        serverId: defaultServerId,
-        repo: issue.suggestedRepo,
-      });
-    }
-  };
-
-  const handleLinkJiraSessionToExisting = (task: Task, sessionId: string, jiraKey: string) => {
-    const meta = parseTaskDescription(task.description);
-    const nextSessions = Array.from(new Set([...meta.sessions, sessionId]));
-    const picked = ocSessions.find((s) => s.id === sessionId);
-    const nextDesc = formatTaskDescription({
-      ...meta,
-      jira: meta.jira || jiraKey,
-      server: picked?.serverId || meta.server || defaultServerId,
-      repo: meta.repo || picked?.repoShort || "",
-      sessions: nextSessions,
-    });
-    void onUpdate(task.id, { description: nextDesc });
-    void syncSessionToJiraIssue({
-      jiraKey,
-      sessionID: sessionId,
-      sessionTitle: task.content,
-      serverId: picked?.serverId || meta.server || defaultServerId,
-      repo: meta.repo || picked?.repoShort,
-    });
-  };
 
   const runTriage = useCallback(async () => {
     if (backlogTasks.length === 0) return;
@@ -4676,7 +4513,6 @@ function BacklogView({
 
   const selectTask = (id: string, openMobile = false) => {
     setTriageOpen(false);
-    setJiraOpen(false);
     setSelectedId(id);
     if (expandedId !== id) onToggle(id);
     if (openMobile) setMobileShowStage(true);
@@ -5003,24 +4839,10 @@ function BacklogView({
                 </span>
               </div>
               <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setTriageOpen(false);
-                    setJiraOpen(true);
-                    setMobileShowStage(true);
-                    if (!jiraData?.issues?.length && !jiraLoading) void runJiraPull();
-                  }}
-                  className="inline-flex items-center gap-1 rounded border border-blue-500/40 bg-zinc-900/80 px-1.5 py-0.5 font-mono text-[10px] font-medium text-blue-400 hover:border-blue-500 hover:text-blue-300"
-                  title="Pull assigned Jira issues via Atlassian MCP"
-                >
-                  🎫 Jira
-                </button>
                 {backlogTasks.length > 0 && (
                   <button
                     type="button"
                     onClick={() => {
-                      setJiraOpen(false);
                       setTriageOpen(true);
                       setMobileShowStage(true);
                       if (!triageData && !triageLoading) void runTriage();
@@ -5076,6 +4898,15 @@ function BacklogView({
               </>
             )}
           </section>
+
+          <UnlinkedJiraSection
+            items={unlinkedJiraIssues}
+            loading={jiraLoading}
+            error={jiraError}
+            onRefresh={onRefreshJira}
+            onTrack={onTrackJiraIssue}
+            onIgnore={onIgnoreJiraIssue}
+          />
         </aside>
 
         {/* DRAGGABLE RESIZE HANDLE */}
@@ -5102,16 +4933,15 @@ function BacklogView({
         {/* RIGHT MAIN STAGE WORKSPACE */}
         <div
           className={`min-w-0 flex-1 min-h-0 flex flex-col md:h-full ${
-            mobileShowStage && (selectedTask || triageOpen || jiraOpen) ? "block" : "hidden md:flex"
+            mobileShowStage && (selectedTask || triageOpen) ? "block" : "hidden md:flex"
           }`}
         >
-          {mobileShowStage && (selectedTask || triageOpen || jiraOpen) && (
+          {mobileShowStage && (selectedTask || triageOpen) && (
             <button
               type="button"
               onClick={() => {
                 setMobileShowStage(false);
                 setTriageOpen(false);
-                setJiraOpen(false);
               }}
               className="mb-2 inline-flex items-center gap-1.5 text-[12px] font-medium text-orange-400 md:hidden"
             >
@@ -5119,23 +4949,7 @@ function BacklogView({
             </button>
           )}
 
-          {jiraOpen ? (
-            <JiraPullStage
-              data={jiraData}
-              loading={jiraLoading}
-              allTasks={[...focusTasks, ...backlogTasks]}
-              ocSessions={ocSessions}
-              defaultServerId={defaultServerId}
-              onRefresh={runJiraPull}
-              onPullIssue={handlePullJiraIssue}
-              onSelectExistingTask={(taskId) => {
-                setJiraOpen(false);
-                selectTask(taskId, true);
-              }}
-              onLinkSessionToExisting={handleLinkJiraSessionToExisting}
-              onClose={() => setJiraOpen(false)}
-            />
-          ) : triageOpen && backlogTasks.length > 0 ? (
+          {triageOpen && backlogTasks.length > 0 ? (
             <TriageStage
               suggestions={triageData?.suggestions ?? []}
               loading={triageLoading}
