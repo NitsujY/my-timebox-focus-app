@@ -160,7 +160,13 @@ const btn =
 const input =
   "w-full rounded-md border border-zinc-800 bg-zinc-900 px-3 py-2 text-[15px] outline-none placeholder:text-zinc-600 focus:border-zinc-700";
 
-async function api(token: string, path: string, method = "GET", body?: object) {
+async function api(
+  token: string,
+  path: string,
+  method = "GET",
+  body?: object,
+  opts?: { noRefresh?: boolean },
+) {
   const cleanPassed = token.trim();
   const call = (t: string) =>
     fetch(API + path, {
@@ -171,12 +177,20 @@ async function api(token: string, path: string, method = "GET", body?: object) {
       },
       body: body ? JSON.stringify(body) : undefined,
     });
-  // Only prefer localStorage token if the caller didn't pass a different explicit token
   const stored = load("tb_token", "").trim();
   const effectiveToken = cleanPassed || stored;
   let res = await call(effectiveToken);
-  if (res.status === 401 && load("tb_refresh", "") && effectiveToken === stored)
-    res = await call(await refreshToken()); // OAuth token expired — refresh & retry once
+  if (res.status === 401 && !opts?.noRefresh && load("tb_refresh", "")) {
+    // If another call/tab already refreshed tb_token while this caller held a stale token,
+    // retry with the latest stored token first before hitting the OAuth token endpoint.
+    const latestStored = load("tb_token", "").trim();
+    if (latestStored && latestStored !== effectiveToken) {
+      res = await call(latestStored);
+    }
+    if (res.status === 401 && load("tb_refresh", "")) {
+      res = await call(await refreshToken(effectiveToken)); // OAuth token expired — refresh & retry once
+    }
+  }
   if (!res.ok) throw new Error(`${res.status} ${path}`);
   return res.status === 204 ? null : res.json();
 }
@@ -705,6 +719,24 @@ export default function App() {
     handleOAuthCallback()
       .then((t) => t && setToken(t))
       .catch((e) => setOauthErr(e instanceof Error ? e.message : String(e)));
+  }, []);
+
+  // keep React token state synced when OAuth refreshes in-tab or in another tab
+  useEffect(() => {
+    const syncToken = () => setToken(load("tb_token", ""));
+    const onTokenEvent = (e: Event) => {
+      const detail = (e as CustomEvent<string>).detail;
+      setToken(typeof detail === "string" ? detail : load("tb_token", ""));
+    };
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === "tb_token") syncToken();
+    };
+    window.addEventListener("tb-token-change", onTokenEvent);
+    window.addEventListener("storage", onStorage);
+    return () => {
+      window.removeEventListener("tb-token-change", onTokenEvent);
+      window.removeEventListener("storage", onStorage);
+    };
   }, []);
 
   const updatePrefs = (p: Partial<Prefs>) =>
@@ -2664,7 +2696,9 @@ function Connect({
     if (!cleanToken) return;
     try {
       const ps = arr<Project & { is_inbox_project?: boolean; inbox_project?: boolean }>(
-        await api(cleanToken, "/projects"),
+        await api(cleanToken, "/projects", "GET", undefined, {
+          noRefresh: cleanToken !== load("tb_token", "").trim(),
+        }),
       );
       // auto-pick the first project besides Inbox — no manual selection needed
       // (fall back to Inbox itself if it's the only project)

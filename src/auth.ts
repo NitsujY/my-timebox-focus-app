@@ -76,15 +76,39 @@ export async function handleOAuthCallback(): Promise<string | null> {
   return load("tb_token", "");
 }
 
+const notifyTokenChange = (token: string) => {
+  window.dispatchEvent(new CustomEvent("tb-token-change", { detail: token }));
+};
+
 const saveTokens = (d: { access_token: string; refresh_token?: string }) => {
   save("tb_token", d.access_token);
   if (d.refresh_token) save("tb_refresh", d.refresh_token);
+  notifyTokenChange(d.access_token);
 };
 
-// OAuth tokens expire after 1h; dedupe concurrent refreshes (rotation + 401 storms)
+const clearTokensIfMatching = (expectedRt: string) => {
+  // Don't wipe tokens if another tab already rotated tb_refresh
+  if (load("tb_refresh", "") !== expectedRt) return;
+  localStorage.removeItem("tb_token");
+  localStorage.removeItem("tb_refresh");
+  notifyTokenChange("");
+};
+
+const withRefreshLock = <T>(fn: () => Promise<T>): Promise<T> => {
+  const locks = typeof navigator !== "undefined" ? navigator.locks : undefined;
+  if (locks?.request) return locks.request("tb_todoist_refresh", fn) as Promise<T>;
+  return fn();
+};
+
+// OAuth tokens expire after 1h; dedupe concurrent refreshes (rotation + 401 storms, across tabs too)
 let refreshing: Promise<string> | null = null;
-export function refreshToken(): Promise<string> {
-  return (refreshing ??= (async () => {
+export function refreshToken(failedAccessToken?: string): Promise<string> {
+  return (refreshing ??= withRefreshLock(async () => {
+    const currentToken = load("tb_token", "").trim();
+    if (failedAccessToken && currentToken && currentToken !== failedAccessToken) {
+      notifyTokenChange(currentToken);
+      return currentToken;
+    }
     const rt = load("tb_refresh", "");
     if (!rt) throw new Error("401 Unauthorized");
     const res = await fetch(TOKEN_URL, {
@@ -97,14 +121,18 @@ export function refreshToken(): Promise<string> {
       }),
     });
     if (!res.ok) {
-      localStorage.removeItem("tb_token");
-      localStorage.removeItem("tb_refresh");
-      throw new Error("Todoist session expired — reconnect");
+      // Only clear stored credentials when Todoist explicitly rejects the refresh grant.
+      // Transient 5xx / 429 errors should not log the user out.
+      if (res.status === 400 || res.status === 401) {
+        clearTokensIfMatching(rt);
+        throw new Error("Todoist session expired — reconnect");
+      }
+      throw new Error(`Todoist auth refresh failed (${res.status}) — retrying`);
     }
     const d = await res.json();
     saveTokens({ access_token: d.access_token, refresh_token: d.refresh_token ?? rt });
     return d.access_token as string;
-  })().finally(() => {
+  }).finally(() => {
     refreshing = null;
   }));
 }
