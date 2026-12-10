@@ -40,6 +40,8 @@ export type OpenCodeConfig = {
   defaultModel?: string;
   /** Favorite model keys (`providerID/id`) shown first in model selectors */
   favoriteModels?: string[];
+  /** Favorite project labels or dirs pinned to the top of project dropdowns */
+  favoriteProjects?: string[];
   /** Configured execution servers (local laptop, remote devboxes, homelab, etc.) */
   servers: OpenCodeServer[];
 };
@@ -117,6 +119,7 @@ export const DEFAULT_OC_CONFIG: OpenCodeConfig = {
   defaultServerId: "local",
   defaultModel: "",
   favoriteModels: [],
+  favoriteProjects: [],
   servers: DEFAULT_SERVERS,
 };
 
@@ -150,6 +153,9 @@ export function loadOpenCodeConfig(): OpenCodeConfig {
           defaultModel: parsedExisting.defaultModel ?? "",
           favoriteModels: Array.isArray(parsedExisting.favoriteModels)
             ? parsedExisting.favoriteModels.filter((x): x is string => typeof x === "string")
+            : [],
+          favoriteProjects: Array.isArray(parsedExisting.favoriteProjects)
+            ? parsedExisting.favoriteProjects.filter((x): x is string => typeof x === "string")
             : [],
           servers: list,
         });
@@ -215,6 +221,9 @@ export function loadOpenCodeConfig(): OpenCodeConfig {
       defaultModel: parsed.defaultModel ?? "",
       favoriteModels: Array.isArray(parsed.favoriteModels)
         ? parsed.favoriteModels.filter((x): x is string => typeof x === "string")
+        : [],
+      favoriteProjects: Array.isArray(parsed.favoriteProjects)
+        ? parsed.favoriteProjects.filter((x): x is string => typeof x === "string")
         : [],
       servers,
     };
@@ -766,6 +775,54 @@ export function pathToRepoLabel(dir: string, defaultDir = DEFAULT_WORKSPACE_DIR)
   const parts = clean.split("/").filter(Boolean);
   if (parts.length === 0) return "~";
   return parts.length >= 2 ? parts.slice(-2).join("/") : parts[0];
+}
+
+export function isFavoriteRepo(
+  repo: Pick<OpenCodeRepo, "label" | "dir">,
+  favoriteProjects: string[] = [],
+): boolean {
+  if (favoriteProjects.length === 0) return false;
+  const normLabel = repo.label.trim().toLowerCase();
+  const normDir = repo.dir.trim().replace(/\/+$/, "").toLowerCase();
+  return favoriteProjects.some((f) => {
+    const nf = f.trim().replace(/\/+$/, "").toLowerCase();
+    return nf === normLabel || (Boolean(normDir) && nf === normDir);
+  });
+}
+
+export function partitionReposByFavorite(
+  repos: OpenCodeRepo[],
+  favoriteProjects: string[] = [],
+): { favorites: OpenCodeRepo[]; others: OpenCodeRepo[] } {
+  if (favoriteProjects.length === 0) return { favorites: [], others: repos };
+  const order = new Map<string, number>();
+  favoriteProjects.forEach((f, idx) => {
+    const nf = f.trim().replace(/\/+$/, "").toLowerCase();
+    if (nf && !order.has(nf)) order.set(nf, idx);
+  });
+  const favorites: OpenCodeRepo[] = [];
+  const others: OpenCodeRepo[] = [];
+  for (const r of repos) {
+    const normLabel = r.label.trim().toLowerCase();
+    const normDir = r.dir.trim().replace(/\/+$/, "").toLowerCase();
+    if (order.has(normLabel) || (normDir && order.has(normDir))) {
+      favorites.push(r);
+    } else {
+      others.push(r);
+    }
+  }
+  favorites.sort((a, b) => {
+    const ia =
+      order.get(a.label.trim().toLowerCase()) ??
+      order.get(a.dir.trim().replace(/\/+$/, "").toLowerCase()) ??
+      9999;
+    const ib =
+      order.get(b.label.trim().toLowerCase()) ??
+      order.get(b.dir.trim().replace(/\/+$/, "").toLowerCase()) ??
+      9999;
+    return ia - ib;
+  });
+  return { favorites, others };
 }
 
 export function mergeRepos(

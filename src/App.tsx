@@ -28,12 +28,14 @@ import {
   getOpenCodeWebUrl,
   interruptOpenCodeSession,
   invalidateSessionSummary,
+  isFavoriteRepo,
   KNOWN_REPOS,
   loadCachedJiraIssues,
   loadOpenCodeConfig,
   loadTaskDraft,
   mergeRepos,
   parseTaskDescription,
+  partitionReposByFavorite,
   pathToRepoLabel,
   renameOpenCodeSession,
   replyOpenCodeForm,
@@ -2493,6 +2495,7 @@ export default function App() {
             onSyncComments={syncComments}
             onSyncServerProjects={handleSyncServerProjects}
             ocModelsByServer={ocModelsByServer}
+            ocProjectsByServer={ocProjectsByServer}
             onReset={() => {
               localStorage.clear();
               location.reload();
@@ -2545,6 +2548,7 @@ export default function App() {
             ocVerifyById={ocVerifyById}
             ocModelsByServer={ocModelsByServer}
             favoriteModels={ocConfig.favoriteModels}
+            favoriteProjects={ocConfig.favoriteProjects}
             ocProjectsByServer={ocProjectsByServer}
             onAddProject={addProjectToServer}
             onRefreshProjects={refreshProjectsForServer}
@@ -2619,6 +2623,7 @@ export default function App() {
             ocVerifyById={ocVerifyById}
             ocModelsByServer={ocModelsByServer}
             favoriteModels={ocConfig.favoriteModels}
+            favoriteProjects={ocConfig.favoriteProjects}
             ocProjectsByServer={ocProjectsByServer}
             onAddProject={addProjectToServer}
             onRefreshProjects={refreshProjectsForServer}
@@ -2817,6 +2822,7 @@ function ModelSelect({
   onChange,
   models,
   favoriteModels = [],
+  favoriteProjects = [],
   defaultLabel,
   ariaLabel = "OpenCode model",
   title,
@@ -2827,6 +2833,7 @@ function ModelSelect({
   onChange: (val: string) => void;
   models: OpenCodeModelOption[];
   favoriteModels?: string[];
+  favoriteProjects?: string[];
   defaultLabel: string;
   ariaLabel?: string;
   title?: string;
@@ -2891,6 +2898,48 @@ function ModelSelect({
         </button>
       )}
     </span>
+  );
+}
+
+
+function RepoSelectOptions({
+  repos,
+  favoriteProjects = [],
+}: {
+  repos: OpenCodeRepo[];
+  favoriteProjects?: string[];
+}) {
+  const { favorites, others } = partitionReposByFavorite(repos, favoriteProjects);
+  if (favorites.length === 0) {
+    return (
+      <>
+        {repos.map((r) => (
+          <option key={r.label} value={r.label}>
+            {shortRepo(r.label)} ({r.dir})
+          </option>
+        ))}
+      </>
+    );
+  }
+  return (
+    <>
+      <optgroup label="★ Favorites">
+        {favorites.map((r) => (
+          <option key={r.label} value={r.label}>
+            ★ {shortRepo(r.label)} ({r.dir})
+          </option>
+        ))}
+      </optgroup>
+      {others.length > 0 && (
+        <optgroup label="All projects">
+          {others.map((r) => (
+            <option key={r.label} value={r.label}>
+              {shortRepo(r.label)} ({r.dir})
+            </option>
+          ))}
+        </optgroup>
+      )}
+    </>
   );
 }
 
@@ -3318,6 +3367,7 @@ function FocusView({
   ocVerifyById,
   ocModelsByServer,
   favoriteModels = [],
+  favoriteProjects = [],
   ocProjectsByServer,
   onAddProject,
   onRefreshProjects,
@@ -3375,6 +3425,7 @@ function FocusView({
   ocVerifyById?: Record<string, OpenCodeVerifyResult>;
   ocModelsByServer: Record<string, OpenCodeModelOption[]>;
   favoriteModels?: string[];
+  favoriteProjects?: string[];
   ocProjectsByServer?: Record<string, OpenCodeRepo[]>;
   onAddProject?: (serverId: string, label: string, dir: string) => void;
   onRefreshProjects?: (serverId: string) => Promise<unknown>;
@@ -4107,6 +4158,7 @@ function FocusView({
               ocServerOnlineById={ocServerOnlineById}
               ocModelsByServer={ocModelsByServer}
               favoriteModels={favoriteModels}
+              favoriteProjects={favoriteProjects}
               ocProjectsByServer={ocProjectsByServer}
               onAddProject={onAddProject}
               onRefreshProjects={onRefreshProjects}
@@ -4126,6 +4178,7 @@ function FocusView({
                 ocServerOnlineById={ocServerOnlineById}
                 ocModelsByServer={ocModelsByServer}
                 favoriteModels={favoriteModels}
+                favoriteProjects={favoriteProjects}
                 ocProjectsByServer={ocProjectsByServer}
                 onAddProject={onAddProject}
                 onRefreshProjects={onRefreshProjects}
@@ -4277,6 +4330,7 @@ function FocusView({
                 onOpenOcSettings={onOpenOcSettings}
                 ocModelsByServer={ocModelsByServer}
                 favoriteModels={favoriteModels}
+                favoriteProjects={favoriteProjects}
                 ocProjectsByServer={ocProjectsByServer}
                 onAddProject={onAddProject}
                 onRefreshProjects={onRefreshProjects}
@@ -4377,6 +4431,7 @@ function BacklogView({
   ocVerifyById,
   ocModelsByServer,
   favoriteModels = [],
+  favoriteProjects = [],
   ocProjectsByServer,
   onAddProject,
   onRefreshProjects,
@@ -4422,6 +4477,7 @@ function BacklogView({
   ocVerifyById?: Record<string, OpenCodeVerifyResult>;
   ocModelsByServer: Record<string, OpenCodeModelOption[]>;
   favoriteModels?: string[];
+  favoriteProjects?: string[];
   ocProjectsByServer?: Record<string, OpenCodeRepo[]>;
   onAddProject?: (serverId: string, label: string, dir: string) => void;
   onRefreshProjects?: (serverId: string) => Promise<unknown>;
@@ -4905,6 +4961,7 @@ function BacklogView({
               ocServerOnlineById={ocServerOnlineById}
               ocModelsByServer={ocModelsByServer}
               favoriteModels={favoriteModels}
+              favoriteProjects={favoriteProjects}
               ocProjectsByServer={ocProjectsByServer}
               onAddProject={onAddProject}
               onRefreshProjects={onRefreshProjects}
@@ -5023,6 +5080,7 @@ function BacklogView({
                 onOpenOcSettings={onOpenOcSettings}
                 ocModelsByServer={ocModelsByServer}
                 favoriteModels={favoriteModels}
+                favoriteProjects={favoriteProjects}
                 ocProjectsByServer={ocProjectsByServer}
                 onAddProject={onAddProject}
                 onRefreshProjects={onRefreshProjects}
@@ -5829,6 +5887,7 @@ function TaskRow({
   onOpenOcSettings,
   ocModelsByServer = {},
   favoriteModels = [],
+  favoriteProjects = [],
   ocProjectsByServer = {},
   onAddProject,
   onRefreshProjects,
@@ -5878,6 +5937,7 @@ function TaskRow({
   onOpenOcSettings?: () => void;
   ocModelsByServer?: Record<string, OpenCodeModelOption[]>;
   favoriteModels?: string[];
+  favoriteProjects?: string[];
   ocProjectsByServer?: Record<string, OpenCodeRepo[]>;
   onAddProject?: (serverId: string, label: string, dir: string) => void;
   onRefreshProjects?: (serverId: string) => Promise<unknown>;
@@ -6261,6 +6321,7 @@ function TaskRow({
           onOpenOcSettings={onOpenOcSettings}
           ocModelsByServer={ocModelsByServer}
           favoriteModels={favoriteModels}
+          favoriteProjects={favoriteProjects}
           ocProjectsByServer={ocProjectsByServer}
           onAddProject={onAddProject}
           onRefreshProjects={onRefreshProjects}
@@ -6711,6 +6772,7 @@ function RowEditor({
   onOpenOcSettings,
   ocModelsByServer = {},
   favoriteModels = [],
+  favoriteProjects = [],
   ocProjectsByServer = {},
   onAddProject,
   onRefreshProjects,
@@ -6751,6 +6813,7 @@ function RowEditor({
   onOpenOcSettings?: () => void;
   ocModelsByServer?: Record<string, OpenCodeModelOption[]>;
   favoriteModels?: string[];
+  favoriteProjects?: string[];
   ocProjectsByServer?: Record<string, OpenCodeRepo[]>;
   onAddProject?: (serverId: string, label: string, dir: string) => void;
   onRefreshProjects?: (serverId: string) => Promise<unknown>;
@@ -7519,11 +7582,7 @@ function RowEditor({
               className="rounded border border-zinc-800 bg-zinc-950 px-2 py-0.5 text-zinc-200 outline-none"
             >
               <option value="">~ ({activeSrvObj?.defaultDir || "/Users/justinyu"})</option>
-              {serverRepos.map((r) => (
-                <option key={r.label} value={r.label}>
-                  {shortRepo(r.label)} ({r.dir})
-                </option>
-              ))}
+              <RepoSelectOptions repos={serverRepos} favoriteProjects={favoriteProjects} />
               <option value="__add_custom__">+ Open other folder…</option>
             </select>
             <button
@@ -7558,6 +7617,7 @@ function RowEditor({
       onChange={handleModelChange}
       models={serverModels}
       favoriteModels={favoriteModels}
+      favoriteProjects={favoriteProjects}
       defaultLabel={
         effectiveDefaultModel
           ? `Default (${shortModelLabel(effectiveDefaultModel, serverModels)})`
@@ -8039,11 +8099,7 @@ function RowEditor({
                         className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono text-[12px] text-zinc-200 outline-none hover:border-zinc-700"
                       >
                         <option value="">~ ({activeSrvObj?.defaultDir || "/Users/justinyu"})</option>
-                        {serverRepos.map((r) => (
-                          <option key={r.label} value={r.label}>
-                            {shortRepo(r.label)} ({r.dir})
-                          </option>
-                        ))}
+                        <RepoSelectOptions repos={serverRepos} favoriteProjects={favoriteProjects} />
                         <option value="__add_custom__">+ Open other folder…</option>
                       </select>
                       <button
@@ -9201,6 +9257,7 @@ function AddRow({
   ocServerOnlineById = {},
   ocModelsByServer = {},
   favoriteModels = [],
+  favoriteProjects = [],
   ocProjectsByServer = {},
   onAddProject,
   onRefreshProjects,
@@ -9220,6 +9277,7 @@ function AddRow({
   ocServerOnlineById?: Record<string, boolean>;
   ocModelsByServer?: Record<string, OpenCodeModelOption[]>;
   favoriteModels?: string[];
+  favoriteProjects?: string[];
   ocProjectsByServer?: Record<string, OpenCodeRepo[]>;
   onAddProject?: (serverId: string, label: string, dir: string) => void;
   onRefreshProjects?: (serverId: string) => Promise<unknown>;
@@ -9595,11 +9653,7 @@ function AddRow({
               className="min-w-0 flex-1 rounded border border-zinc-800 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-200 outline-none transition-colors hover:border-zinc-700 focus:border-orange-500/70"
             >
               <option value="">~ ({activeSrvObj?.defaultDir || "/Users/justinyu"})</option>
-              {serverRepos.map((r) => (
-                <option key={r.label} value={r.label}>
-                  {shortRepo(r.label)} ({r.dir})
-                </option>
-              ))}
+              <RepoSelectOptions repos={serverRepos} favoriteProjects={favoriteProjects} />
               <option value="__add_custom__">+ Open other folder…</option>
             </select>
 
@@ -9686,6 +9740,7 @@ function AddRow({
                   }}
                   models={serverModels}
                   favoriteModels={favoriteModels}
+                  favoriteProjects={favoriteProjects}
                   defaultLabel={
                     effectiveDefaultModel
                       ? `Default (${shortModelLabel(effectiveDefaultModel, serverModels)})`
@@ -11107,6 +11162,7 @@ function SettingsPage({
   onSyncComments,
   onSyncServerProjects,
   ocModelsByServer = {},
+  ocProjectsByServer = {},
 }: {
   prefs: Prefs;
   onPrefs: (p: Partial<Prefs>) => void;
@@ -11130,6 +11186,7 @@ function SettingsPage({
   onSyncComments: () => void;
   onSyncServerProjects?: (serverId: string) => Promise<number | void>;
   ocModelsByServer?: Record<string, OpenCodeModelOption[]>;
+  ocProjectsByServer?: Record<string, OpenCodeRepo[]>;
 }) {
   const [activeTab, setActiveTab] = useState<"fleet" | "focus" | "hardware" | "system">("fleet");
   const [editingSrvId, setEditingSrvId] = useState<string | null>(null);
@@ -11143,6 +11200,9 @@ function SettingsPage({
   const [newDir, setNewDir] = useState("/Users/justinyu");
   const [showAddServer, setShowAddServer] = useState(false);
   const [favModelQuery, setFavModelQuery] = useState("");
+  const [favProjectQuery, setFavProjectQuery] = useState("");
+  const [newFavProjLabel, setNewFavProjLabel] = useState("");
+  const [newFavProjDir, setNewFavProjDir] = useState("");
 
   const card = "rounded-lg border border-zinc-800/90 bg-zinc-900/40 p-4 space-y-3";
   const row = "flex items-center justify-between gap-4 py-2 border-b border-zinc-800/40 last:border-b-0";
@@ -11166,6 +11226,65 @@ function SettingsPage({
     }
     return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name));
   }, [ocConfig.servers, ocModelsByServer]);
+
+  const allKnownProjects = useMemo(() => {
+    const map = new Map<string, OpenCodeRepo>();
+    for (const srv of ocConfig.servers) {
+      for (const r of [...(srv.repos ?? []), ...(ocProjectsByServer[srv.id] ?? [])]) {
+        if (!r?.label) continue;
+        const key = r.label.trim().toLowerCase();
+        if (!map.has(key)) map.set(key, r);
+      }
+    }
+    return Array.from(map.values()).sort((a, b) =>
+      shortRepo(a.label).localeCompare(shortRepo(b.label)),
+    );
+  }, [ocConfig.servers, ocProjectsByServer]);
+
+  const favoriteProjects = ocConfig.favoriteProjects ?? [];
+
+  const toggleFavoriteProject = (labelOrDir: string) => {
+    const clean = labelOrDir.trim();
+    if (!clean) return;
+    const norm = clean.replace(/\/+$/, "").toLowerCase();
+    const exists = favoriteProjects.some(
+      (f) => f.trim().replace(/\/+$/, "").toLowerCase() === norm,
+    );
+    onOcConfig({
+      favoriteProjects: exists
+        ? favoriteProjects.filter(
+            (f) => f.trim().replace(/\/+$/, "").toLowerCase() !== norm,
+          )
+        : [...favoriteProjects, clean],
+    });
+  };
+
+  const handleAddFavoriteProject = () => {
+    const rawLabel = newFavProjLabel.trim();
+    const rawDir = newFavProjDir.trim();
+    if (!rawLabel && !rawDir) return;
+    const label = rawLabel || pathToRepoLabel(rawDir);
+    const norm = label.toLowerCase();
+    const nextFavs = favoriteProjects.some((f) => f.trim().toLowerCase() === norm)
+      ? favoriteProjects
+      : [...favoriteProjects, label];
+    if (rawDir) {
+      const targetSrvId = ocConfig.defaultServerId || ocConfig.servers[0]?.id;
+      const nextServers = ocConfig.servers.map((srv) => {
+        if (srv.id !== targetSrvId) return srv;
+        const existing = srv.repos ?? [];
+        const hasRepo = existing.some(
+          (r) => r.label.toLowerCase() === norm || r.dir.replace(/\/+$/, "") === rawDir.replace(/\/+$/, ""),
+        );
+        return hasRepo ? srv : { ...srv, repos: [{ label, dir: rawDir }, ...existing] };
+      });
+      onOcConfig({ favoriteProjects: nextFavs, servers: nextServers });
+    } else {
+      onOcConfig({ favoriteProjects: nextFavs });
+    }
+    setNewFavProjLabel("");
+    setNewFavProjDir("");
+  };
 
   const updateServerField = (srvId: string, patch: Partial<OpenCodeServer>) => {
     const nextServers = ocConfig.servers.map((s) =>
@@ -11456,6 +11575,143 @@ function SettingsPage({
             )}
           </div>
 
+          {/* Favorite Projects Card */}
+          <div className="rounded-lg border border-zinc-800/90 bg-zinc-900/40 p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="flex items-center gap-2">
+                  <h3 className="text-[13px] font-semibold text-zinc-100">Favorite Projects</h3>
+                  <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
+                    {favoriteProjects.length} pinned
+                  </span>
+                </div>
+                <p className="mt-0.5 text-[12px] text-zinc-500">
+                  Pin projects to the top of project dropdowns so you can pick them faster.
+                </p>
+              </div>
+              {favoriteProjects.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => onOcConfig({ favoriteProjects: [] })}
+                  className="rounded border border-zinc-800 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+                >
+                  Clear all
+                </button>
+              )}
+            </div>
+
+            {favoriteProjects.length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {favoriteProjects.map((fav) => {
+                  const found = allKnownProjects.find(
+                    (p) =>
+                      p.label.toLowerCase() === fav.toLowerCase() ||
+                      p.dir.replace(/\/+$/, "").toLowerCase() ===
+                        fav.replace(/\/+$/, "").toLowerCase(),
+                  );
+                  return (
+                    <button
+                      key={fav}
+                      type="button"
+                      onClick={() => toggleFavoriteProject(fav)}
+                      title={found ? `Remove ${found.label} (${found.dir}) from favorites` : "Remove from favorites"}
+                      className="inline-flex items-center gap-1 rounded-md border border-orange-500/30 bg-orange-950/30 px-2 py-0.5 font-mono text-[11px] text-orange-300 hover:border-orange-500/60 hover:bg-orange-950/50"
+                    >
+                      <span>★</span>
+                      <span>{found ? shortRepo(found.label) : shortRepo(fav)}</span>
+                      <span className="text-orange-400/70">×</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              <input
+                type="text"
+                value={newFavProjLabel}
+                onChange={(e) => setNewFavProjLabel(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    handleAddFavoriteProject();
+                  }
+                }}
+                placeholder="Project name (e.g. my-app)"
+                className="min-w-[140px] flex-1 rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-[11.5px] text-zinc-200 outline-none placeholder:text-zinc-600 focus:border-zinc-700"
+              />
+              <input
+                type="text"
+                value={newFavProjDir}
+                onChange={(e) => setNewFavProjDir(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    handleAddFavoriteProject();
+                  }
+                }}
+                placeholder="Path (optional, e.g. ~/Develop/my-app)"
+                className="min-w-[180px] flex-1 rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-[11.5px] text-zinc-200 outline-none placeholder:text-zinc-600 focus:border-zinc-700"
+              />
+              <button
+                type="button"
+                disabled={!newFavProjLabel.trim() && !newFavProjDir.trim()}
+                onClick={handleAddFavoriteProject}
+                className="shrink-0 rounded-md border border-orange-500/40 bg-orange-950/40 px-2.5 py-1.5 font-mono text-[11px] text-orange-300 hover:border-orange-500/70 hover:bg-orange-950/60 disabled:opacity-40"
+              >
+                ＋ Pin project
+              </button>
+            </div>
+
+            {allKnownProjects.length > 0 && (
+              <div className="space-y-2">
+                <input
+                  type="text"
+                  value={favProjectQuery}
+                  onChange={(e) => setFavProjectQuery(e.target.value)}
+                  placeholder="Filter projects by name or path…"
+                  className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-[11.5px] text-zinc-200 outline-none placeholder:text-zinc-600 focus:border-zinc-700"
+                />
+                <div className="max-h-48 overflow-y-auto rounded-md border border-zinc-800/80 bg-zinc-950/60 divide-y divide-zinc-800/50">
+                  {allKnownProjects
+                    .filter((p) => {
+                      const q = favProjectQuery.trim().toLowerCase();
+                      if (!q) return true;
+                      return (
+                        p.label.toLowerCase().includes(q) ||
+                        p.dir.toLowerCase().includes(q)
+                      );
+                    })
+                    .map((p) => {
+                      const isFav = isFavoriteRepo(p, favoriteProjects);
+                      return (
+                        <button
+                          key={p.label}
+                          type="button"
+                          onClick={() => toggleFavoriteProject(p.label)}
+                          className={`flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left font-mono text-[11.5px] transition-colors ${
+                            isFav
+                              ? "bg-orange-950/20 text-orange-200 hover:bg-orange-950/35"
+                              : "text-zinc-300 hover:bg-zinc-900"
+                          }`}
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <span className={isFav ? "text-orange-400" : "text-zinc-600"}>
+                              {isFav ? "★" : "☆"}
+                            </span>
+                            <span className="truncate">{shortRepo(p.label)}</span>
+                          </span>
+                          <span className="max-w-[55%] truncate text-[10.5px] text-zinc-500">
+                            {p.dir}
+                          </span>
+                        </button>
+                      );
+                    })}
+                </div>
+              </div>
+            )}
+          </div>
+
           {/* Execution Fleet Nodes List */}
           <div className="space-y-3">
             <div className="flex items-center justify-between gap-2">
@@ -11599,12 +11855,26 @@ function SettingsPage({
                           ~ ({srv.defaultDir || "/Users/justinyu"})
                         </span>
                       ) : (
-                        srvRepos.map((r) => (
+                        srvRepos.map((r) => {
+                          const isFavProj = isFavoriteRepo(r, favoriteProjects);
+                          return (
                           <span
                             key={r.label}
                             title={r.dir}
-                            className="inline-flex items-center gap-1 rounded border border-zinc-800/80 bg-zinc-950/80 px-2 py-0.5 font-mono text-[11px] text-zinc-300"
+                            className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 font-mono text-[11px] ${
+                              isFavProj
+                                ? "border-orange-500/30 bg-orange-950/30 text-orange-200"
+                                : "border-zinc-800/80 bg-zinc-950/80 text-zinc-300"
+                            }`}
                           >
+                            <button
+                              type="button"
+                              onClick={() => toggleFavoriteProject(r.label)}
+                              title={isFavProj ? "Unpin from favorites" : "Pin to top of project dropdowns"}
+                              className={isFavProj ? "text-orange-400 hover:text-orange-300" : "text-zinc-600 hover:text-orange-400"}
+                            >
+                              {isFavProj ? "★" : "☆"}
+                            </button>
                             {shortRepo(r.label)}
                             {isEditing && (
                               <button
@@ -11621,7 +11891,8 @@ function SettingsPage({
                               </button>
                             )}
                           </span>
-                        ))
+                          );
+                        })
                       )}
                     </div>
 
