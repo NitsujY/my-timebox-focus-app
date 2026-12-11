@@ -67,3 +67,55 @@ test('daily session workflow uses the V2 routes', async (t) => {
   assert.equal(writes[5][1].decision, 'once');
   assert.equal((await fetchOpenCodeSessionSummary(id)).lastAssistantText, 'Ready');
 });
+
+
+test('file attachments serialize cleanly for V2 prompt and parse in summary', async (t) => {
+  const writes = [];
+  t.mock.method(globalThis, 'fetch', async (url, opts) => {
+    const path = new URL(url, 'http://localhost').pathname;
+    if (opts.method === 'POST') {
+      writes.push([path.split('/').pop(), opts.body && JSON.parse(opts.body)]);
+      return Response.json({ data: { id: 'ses_files' } });
+    }
+    if (path.endsWith('/message')) {
+      return Response.json({
+        data: [
+          {
+            id: 'msg_1',
+            type: 'user',
+            text: '',
+            files: [{ name: 'shot.png', mime: 'image/png', data: 'AAAA', source: { type: 'inline' } }],
+            time: { created: 1000 },
+          },
+        ],
+      });
+    }
+    return Response.json({ data: [] });
+  });
+
+  const sampleFile = {
+    uri: 'data:image/png;base64,AAAA',
+    name: 'shot.png',
+    mime: 'image/png',
+    size: 4,
+    source: { type: 'inline' },
+  };
+  const sid = await createAndPromptOpenCodeSession({
+    directory: '/test',
+    promptText: '',
+    files: [sampleFile],
+  });
+  assert.equal(sid, 'ses_files');
+  assert.deepEqual(writes[1], [
+    'prompt',
+    {
+      text: '',
+      files: [{ uri: 'data:image/png;base64,AAAA', name: 'shot.png', source: { type: 'inline' } }],
+      delivery: 'steer',
+    },
+  ]);
+
+  const summary = await fetchOpenCodeSessionSummary(sid);
+  assert.equal(summary.turns.length, 1);
+  assert.deepEqual(summary.turns[0].files, [{ name: 'shot.png', mime: 'image/png', data: 'AAAA' }]);
+});

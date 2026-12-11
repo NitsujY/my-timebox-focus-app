@@ -57,6 +57,7 @@ import {
   type JiraPullResult,
   type TaskDraft,
   type OpenCodeConfig,
+  type OpenCodeFileAttachment,
   type OpenCodeFormRequest,
   type OpenCodeLiveSession,
   type OpenCodeModelOption,
@@ -1514,6 +1515,7 @@ export default function App() {
       repoOverride?: string,
       noteOverride?: string,
       keepSection = false,
+      files?: OpenCodeFileAttachment[],
     ) => {
       const resolvedId = tmpIdMapRef.current.get(t.id) ?? t.id;
       const currentTask =
@@ -1570,6 +1572,7 @@ export default function App() {
             title: sessionTitle,
             directory: resolveRepoDir(repoLabel, serverId, ocProjectsByServer[serverId] ?? []),
             promptText: initialPromptText,
+            files,
             serverId,
             modelKey: modelKey || undefined,
             onSessionCreated: (createdSid) => {
@@ -1617,6 +1620,7 @@ export default function App() {
             await sendOpenCodePrompt(sid, rawPromptText, serverId, {
               pendingFormId: existingLive?.form?.id,
               pendingPermissionId: existingLive?.permission?.id,
+              files,
             });
           } catch (promptErr) {
             const errStr = String(promptErr);
@@ -1633,6 +1637,7 @@ export default function App() {
                 title: sessionTitle,
                 directory: resolveRepoDir(repoLabel, serverId, ocProjectsByServer[serverId] ?? []),
                 promptText: initialPromptText,
+                files,
                 serverId,
                 modelKey: modelKey || undefined,
               });
@@ -3452,6 +3457,8 @@ function FocusView({
     model?: string,
     repo?: string,
     note?: string,
+    keepSection?: boolean,
+    files?: OpenCodeFileAttachment[],
   ) => void;
   onApprove: (t: Task, decision?: "once" | "always" | "reject") => void;
   onAnswerForm: (
@@ -4340,9 +4347,9 @@ function FocusView({
                 agentSec={agentSecBy[selectedTask.id] ?? 0}
                 expanded={true}
                 onToggle={() => setMobileShowStage(false)}
-                onHandToAgent={(p, srvId, mdl, rp, nt) => {
+                onHandToAgent={(p, srvId, mdl, rp, nt, files) => {
                   setSelectedId(selectedTask.id);
-                  onHandToAgent(selectedTask, p, srvId, mdl, rp, nt);
+                  onHandToAgent(selectedTask, p, srvId, mdl, rp, nt, false, files);
                 }}
                 onApprove={(dec) => {
                   onApprove(selectedTask, dec);
@@ -4500,6 +4507,8 @@ function BacklogView({
     model?: string,
     repo?: string,
     note?: string,
+    keepSection?: boolean,
+    files?: OpenCodeFileAttachment[],
   ) => void;
   onApprove: (t: Task, decision?: "once" | "always" | "reject") => void;
   onAnswerForm: (
@@ -5090,8 +5099,8 @@ function BacklogView({
                 agentSec={agentSecBy[selectedTask.id] ?? 0}
                 expanded={true}
                 onToggle={() => setMobileShowStage(false)}
-                onHandToAgent={(p, srvId, mdl, rp, nt) =>
-                  onHandToAgent(selectedTask, p, srvId, mdl, rp, nt)
+                onHandToAgent={(p, srvId, mdl, rp, nt, files) =>
+                  onHandToAgent(selectedTask, p, srvId, mdl, rp, nt, false, files)
                 }
                 onApprove={(dec) => onApprove(selectedTask, dec)}
                 onAnswerForm={(k, v, l, st) => onAnswerForm(selectedTask, k, v, l, st)}
@@ -5338,7 +5347,11 @@ function SessionThread({
   fallbackTool,
 }: {
   turns: SessionTurn[];
-  pendingSteer: { text: string; sentAt: number } | null;
+  pendingSteer: {
+    text: string;
+    sentAt: number;
+    files?: Array<{ name?: string; mime: string; data?: string }>;
+  } | null;
   isRunning: boolean;
   serverLabel: string;
   fallbackText?: string;
@@ -5373,11 +5386,14 @@ function SessionThread({
           (t.text.trim() === cleanPending ||
             (t.timestamp != null && t.timestamp >= pendingSteer.sentAt - 2000)),
       );
-      if (!alreadyInTurns && cleanPending) {
+      if (!alreadyInTurns && (cleanPending || (pendingSteer.files && pendingSteer.files.length > 0))) {
         list.push({
           id: `pending-user-${pendingSteer.sentAt}`,
           role: "user",
           text: cleanPending,
+          ...(pendingSteer.files && pendingSteer.files.length > 0
+            ? { files: pendingSteer.files }
+            : {}),
           tools: [],
           steps: [],
           timestamp: pendingSteer.sentAt,
@@ -5753,9 +5769,46 @@ function SessionThread({
                 </div>
               </div>
 
-              <p className="whitespace-pre-wrap text-[13.5px] leading-relaxed text-zinc-100 font-normal">
-                {turn.text}
-              </p>
+              {turn.files && turn.files.length > 0 && (
+                <div className="flex flex-wrap gap-2 pt-0.5">
+                  {turn.files.map((f, fIdx) => {
+                    const isImg = f.mime?.startsWith("image/") && f.data;
+                    if (isImg) {
+                      return (
+                        <div
+                          key={`${f.name || "img"}-${fIdx}`}
+                          className="overflow-hidden rounded-md border border-zinc-700/80 bg-zinc-950/90"
+                        >
+                          <img
+                            src={`data:${f.mime};base64,${f.data}`}
+                            alt={f.name || "Attached image"}
+                            className="max-h-40 max-w-[220px] object-contain"
+                          />
+                          {f.name && (
+                            <div className="truncate px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
+                              {f.name}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    }
+                    return (
+                      <div
+                        key={`${f.name || "file"}-${fIdx}`}
+                        className="inline-flex items-center gap-1.5 rounded-md border border-zinc-700/80 bg-zinc-950/80 px-2 py-1 font-mono text-[11px] text-zinc-300"
+                      >
+                        <span className="text-amber-300">📎</span>
+                        <span className="max-w-[200px] truncate">{f.name || f.mime || "Attachment"}</span>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+              {turn.text && (
+                <p className="whitespace-pre-wrap text-[13.5px] leading-relaxed text-zinc-100 font-normal">
+                  {turn.text}
+                </p>
+              )}
             </div>
           );
         }
@@ -5909,6 +5962,7 @@ function TaskRow({
     model?: string,
     repo?: string,
     note?: string,
+    files?: OpenCodeFileAttachment[],
   ) => void;
   onApprove: (decision?: "once" | "always" | "reject") => void;
   onAnswerForm: (
@@ -6332,9 +6386,9 @@ function TaskRow({
           onClose={onToggle}
           onUpdate={onUpdate}
           onDuration={onDuration}
-          onHandToAgent={(p, srvId, mdl, rp, nt) => {
+          onHandToAgent={(p, srvId, mdl, rp, nt, files) => {
             setLastSteerAt(Date.now());
-            onHandToAgent(p, srvId, mdl, rp, nt);
+            onHandToAgent(p, srvId, mdl, rp, nt, files);
           }}
           onApprove={onApprove}
           onAnswerForm={onAnswerForm}
@@ -6830,6 +6884,7 @@ function RowEditor({
     model?: string,
     repo?: string,
     note?: string,
+    files?: OpenCodeFileAttachment[],
   ) => void;
   onApprove: (decision?: "once" | "always" | "reject") => void;
   onAnswerForm: (
@@ -6876,7 +6931,16 @@ function RowEditor({
   );
   const [replyText, setReplyText] = useState(() => draft?.replyText ?? "");
   const [draftFormAnswers, setDraftFormAnswers] = useState<Record<string, string | string[]>>({});
-  const [pendingSteer, setPendingSteer] = useState<{ text: string; sentAt: number } | null>(null);
+  const [pendingSteer, setPendingSteer] = useState<{
+    text: string;
+    sentAt: number;
+    files?: Array<{ name?: string; mime: string; data?: string }>;
+  } | null>(null);
+  const [attachedFiles, setAttachedFiles] = useState<OpenCodeFileAttachment[]>([]);
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+  const [attachError, setAttachError] = useState<string | null>(null);
+  const dragDepthRef = useRef(0);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     setDraftFormAnswers({});
@@ -7193,6 +7257,223 @@ function RowEditor({
     }
   };
 
+  const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
+
+  const inferAttachmentMime = (file: File): string => {
+    if (file.type) return file.type;
+    const ext = file.name.split(".").pop()?.toLowerCase() ?? "";
+    const map: Record<string, string> = {
+      md: "text/markdown",
+      txt: "text/plain",
+      log: "text/plain",
+      csv: "text/csv",
+      json: "application/json",
+      pdf: "application/pdf",
+      png: "image/png",
+      jpg: "image/jpeg",
+      jpeg: "image/jpeg",
+      gif: "image/gif",
+      webp: "image/webp",
+      svg: "image/svg+xml",
+      ts: "text/plain",
+      tsx: "text/plain",
+      js: "text/plain",
+      jsx: "text/plain",
+      py: "text/plain",
+      yaml: "text/plain",
+      yml: "text/plain",
+    };
+    return map[ext] || "application/octet-stream";
+  };
+
+  const readFileAsAttachment = (file: File): Promise<OpenCodeFileAttachment> =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const raw = typeof reader.result === "string" ? reader.result : "";
+        const mime = inferAttachmentMime(file);
+        const commaIdx = raw.indexOf(",");
+        const uri =
+          commaIdx >= 0
+            ? `data:${mime};base64,${raw.slice(commaIdx + 1)}`
+            : raw;
+        resolve({
+          uri,
+          name: file.name || "attachment",
+          mime,
+          size: file.size,
+          source: { type: "inline" },
+        });
+      };
+      reader.onerror = () => reject(new Error(`Failed to read ${file.name}`));
+      reader.readAsDataURL(file);
+    });
+
+  const handleAddFiles = async (fileList: FileList | File[]) => {
+    const incoming = Array.from(fileList);
+    if (incoming.length === 0) return;
+    const oversized = incoming.filter((f) => f.size > MAX_ATTACHMENT_BYTES);
+    const valid = incoming.filter((f) => f.size <= MAX_ATTACHMENT_BYTES);
+    if (oversized.length > 0) {
+      setAttachError(
+        `Skipped ${oversized.map((f) => f.name).join(", ")} (exceeds 20 MB limit).`,
+      );
+    } else {
+      setAttachError(null);
+    }
+    if (valid.length === 0) return;
+    try {
+      const read = await Promise.all(valid.map(readFileAsAttachment));
+      setAttachedFiles((prev) => [...prev, ...read]);
+    } catch (err) {
+      setAttachError(err instanceof Error ? err.message : "Failed to read file");
+    }
+  };
+
+  const hasDraggedFiles = (e: React.DragEvent) =>
+    Array.from(e.dataTransfer?.types ?? []).includes("Files");
+
+  const handleComposerDragEnter = (e: React.DragEvent) => {
+    if (!server || !hasDraggedFiles(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current += 1;
+    setIsDraggingFiles(true);
+  };
+
+  const handleComposerDragOver = (e: React.DragEvent) => {
+    if (!server || !hasDraggedFiles(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer.dropEffect = "copy";
+    if (!isDraggingFiles) setIsDraggingFiles(true);
+  };
+
+  const handleComposerDragLeave = (e: React.DragEvent) => {
+    if (!server || !hasDraggedFiles(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setIsDraggingFiles(false);
+    }
+  };
+
+  const handleComposerDrop = (e: React.DragEvent) => {
+    if (!hasDraggedFiles(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current = 0;
+    setIsDraggingFiles(false);
+    if (!server) return;
+    const files = e.dataTransfer?.files;
+    if (files && files.length > 0) {
+      void handleAddFiles(files);
+      promptRef.current?.focus();
+    }
+  };
+
+  const handleComposerPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    if (!server) return;
+    const files = e.clipboardData?.files;
+    if (files && files.length > 0) {
+      e.preventDefault();
+      void handleAddFiles(files);
+    }
+  };
+
+  const formatBytes = (bytes?: number) => {
+    if (!bytes) return "";
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  };
+
+  const attachedFilesPreviewEl =
+    attachedFiles.length > 0 || attachError ? (
+      <div className="space-y-1.5">
+        {attachError && (
+          <div className="flex items-center justify-between rounded-md border border-red-500/40 bg-red-950/40 px-2.5 py-1 text-[11px] text-red-300">
+            <span>{attachError}</span>
+            <button
+              type="button"
+              onClick={() => setAttachError(null)}
+              className="ml-2 text-red-400 hover:text-red-200"
+            >
+              ×
+            </button>
+          </div>
+        )}
+        {attachedFiles.length > 0 && (
+          <div className="flex flex-wrap gap-1.5">
+            {attachedFiles.map((f, idx) => {
+              const isImage = Boolean(f.mime?.startsWith("image/"));
+              return (
+                <div
+                  key={`${f.name || "att"}-${idx}`}
+                  className="group relative flex items-center gap-1.5 rounded-lg border border-zinc-700/80 bg-zinc-900/90 px-2 py-1 text-[11px] text-zinc-200"
+                >
+                  {isImage ? (
+                    <img
+                      src={f.uri}
+                      alt={f.name || "Image"}
+                      className="h-7 w-7 rounded object-cover border border-zinc-700"
+                    />
+                  ) : (
+                    <span className="text-orange-300">📄</span>
+                  )}
+                  <span className="max-w-[150px] truncate font-mono">{f.name || "file"}</span>
+                  {f.size ? (
+                    <span className="font-mono text-[10px] text-zinc-500">
+                      {formatBytes(f.size)}
+                    </span>
+                  ) : null}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setAttachedFiles((prev) => prev.filter((_, i) => i !== idx))
+                    }
+                    title="Remove attachment"
+                    aria-label={`Remove ${f.name || "attachment"}`}
+                    className="ml-0.5 inline-flex h-4 w-4 items-center justify-center rounded-full text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+                  >
+                    ×
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    ) : null;
+
+  const hiddenFileInputEl = (
+    <input
+      ref={fileInputRef}
+      type="file"
+      multiple
+      className="hidden"
+      onChange={(e) => {
+        if (e.target.files && e.target.files.length > 0) {
+          void handleAddFiles(e.target.files);
+        }
+        e.target.value = "";
+      }}
+    />
+  );
+
+  const attachButtonEl = server ? (
+    <button
+      type="button"
+      onClick={() => fileInputRef.current?.click()}
+      title="Attach image or document (or drag & drop / paste)"
+      aria-label="Attach file"
+      className="mb-0.5 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded border border-zinc-800 bg-zinc-900 text-[12px] text-zinc-400 hover:border-orange-500/50 hover:text-orange-300 transition-colors cursor-pointer"
+    >
+      📎
+    </button>
+  ) : null;
+
   const handleComposerKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (isSlashMenuOpen && filteredSlashItems.length > 0) {
       if (e.key === "ArrowDown") {
@@ -7488,21 +7769,41 @@ function RowEditor({
         window.setTimeout(() => scrollThreadToBottom(true), 40);
         return;
       }
+      const filesToSend = attachedFiles.length > 0 ? attachedFiles : undefined;
       const msg =
         cleanReply || (!activeSid ? prompt.trim() || titleLive.current.trim() : "");
-      if (!msg) {
+      if (!msg && !filesToSend) {
         promptRef.current?.focus();
         return;
       }
-      setPendingSteer({ text: msg, sentAt: Date.now() });
-      onHandToAgent(msg, server, explicitModelOverride, repo, note);
+      const pendingFiles = filesToSend?.map((f) => {
+        const commaIdx = f.uri.indexOf(",");
+        return {
+          name: f.name,
+          mime: f.mime || "application/octet-stream",
+          data: commaIdx >= 0 ? f.uri.slice(commaIdx + 1) : undefined,
+        };
+      });
+      setPendingSteer({ text: msg, sentAt: Date.now(), files: pendingFiles });
+      onHandToAgent(msg, server, explicitModelOverride, repo, note, filesToSend);
       setReplyText("");
+      setAttachedFiles([]);
+      setAttachError(null);
       clearTaskDraft(t.id, ["replyText"]);
       window.setTimeout(() => scrollThreadToBottom(true), 40);
     } else {
+      const filesToSend = attachedFiles.length > 0 ? attachedFiles : undefined;
       const initialMsg = prompt.trim() || titleLive.current.trim();
-      if (initialMsg) {
-        setPendingSteer({ text: initialMsg, sentAt: Date.now() });
+      const pendingFiles = filesToSend?.map((f) => {
+        const commaIdx = f.uri.indexOf(",");
+        return {
+          name: f.name,
+          mime: f.mime || "application/octet-stream",
+          data: commaIdx >= 0 ? f.uri.slice(commaIdx + 1) : undefined,
+        };
+      });
+      if (initialMsg || pendingFiles) {
+        setPendingSteer({ text: initialMsg, sentAt: Date.now(), files: pendingFiles });
       }
       const resolvedModelForStart =
         model || effectiveDefaultModel || undefined;
@@ -7512,7 +7813,10 @@ function RowEditor({
         activeSid ? explicitModelOverride : resolvedModelForStart,
         repo,
         note,
+        filesToSend,
       );
+      setAttachedFiles([]);
+      setAttachError(null);
       clearTaskDraft(t.id, ["prompt"]);
       window.setTimeout(() => scrollThreadToBottom(true), 40);
     }
@@ -8258,7 +8562,18 @@ function RowEditor({
                     </span>
                   </div>
 
-                  <div className="relative">
+                  <div
+                    className={`relative space-y-2 rounded-xl transition-colors ${
+                      isDraggingFiles
+                        ? "ring-2 ring-orange-500/70 bg-orange-950/10"
+                        : ""
+                    }`}
+                    onDragEnter={handleComposerDragEnter}
+                    onDragOver={handleComposerDragOver}
+                    onDragLeave={handleComposerDragLeave}
+                    onDrop={handleComposerDrop}
+                  >
+                    {hiddenFileInputEl}
                     {slashMenuEl}
                     <textarea
                       ref={promptRef}
@@ -8273,9 +8588,17 @@ function RowEditor({
                       }}
                       onBlur={flush}
                       onKeyDown={handleComposerKeyDown}
-                      placeholder={`Describe the objective for OpenCode on ${targetLabel}… (type / for commands, skills & tools)`}
+                      onPaste={handleComposerPaste}
+                      placeholder={`Describe the objective for OpenCode on ${targetLabel}… (type / for commands · drop or paste files/images)`}
                       className="w-full resize-none rounded-xl border border-zinc-800 bg-zinc-950/90 p-3.5 text-[14px] leading-relaxed text-zinc-100 outline-none placeholder:text-zinc-600 focus:border-orange-500/70 transition-colors"
                     />
+                    {attachedFilesPreviewEl}
+                    <div className="flex items-center gap-2">
+                      {attachButtonEl}
+                      <span className="text-[11px] text-zinc-500">
+                        {isDraggingFiles ? "Drop files or images to attach…" : "Drag & drop or paste images/documents"}
+                      </span>
+                    </div>
                   </div>
 
                   <div className="flex items-center justify-between pt-1">
@@ -8493,7 +8816,20 @@ function RowEditor({
               </div>
 
               {/* Compact Bottom Steer Composer */}
-              <div className="relative shrink-0 mt-1.5 flex items-end gap-2 rounded-xl border border-zinc-800 bg-zinc-950/95 px-3 py-1.5 focus-within:border-orange-500/70">
+              <div
+                className={`relative shrink-0 mt-1.5 flex flex-col gap-1.5 rounded-xl border bg-zinc-950/95 px-3 py-1.5 transition-colors ${
+                  isDraggingFiles
+                    ? "border-orange-500 ring-2 ring-orange-500/30 bg-orange-950/15"
+                    : "border-zinc-800 focus-within:border-orange-500/70"
+                }`}
+                onDragEnter={handleComposerDragEnter}
+                onDragOver={handleComposerDragOver}
+                onDragLeave={handleComposerDragLeave}
+                onDrop={handleComposerDrop}
+              >
+                {hiddenFileInputEl}
+                {attachedFilesPreviewEl}
+                <div className="relative flex items-end gap-2">
                 {slashMenuEl}
                 {server && (
                   <button
@@ -8506,6 +8842,7 @@ function RowEditor({
                     /
                   </button>
                 )}
+                {attachButtonEl}
                 <textarea
                   ref={promptRef}
                   rows={1}
@@ -8517,7 +8854,12 @@ function RowEditor({
                     saveTaskDraft(t.id, { replyText: val });
                   }}
                   onKeyDown={handleComposerKeyDown}
-                  placeholder={`Steer OpenCode on ${targetLabel} (type / for skills & commands · ⌘↵ to send)…`}
+                  onPaste={handleComposerPaste}
+                  placeholder={
+                    isDraggingFiles
+                      ? "Drop image or document to attach…"
+                      : `Steer OpenCode on ${targetLabel} (/ for skills · drop/paste files · ⌘↵ to send)…`
+                  }
                   className="min-w-0 flex-1 resize-none overflow-y-auto max-h-36 bg-transparent py-0.5 text-[13.5px] leading-relaxed text-zinc-100 outline-none placeholder:text-zinc-600"
                 />
                 <div className="flex shrink-0 items-center gap-1.5 pb-0.5">
@@ -8547,6 +8889,7 @@ function RowEditor({
                     <span>↑</span>
                     <span>Send</span>
                   </button>
+                </div>
                 </div>
               </div>
             </div>
@@ -8896,10 +9239,19 @@ function RowEditor({
 
             {/* 5. Compact Single-Line Steer / Prompt Composer */}
             <div
-              className={`relative flex items-end gap-2 rounded-lg border border-zinc-800/90 bg-zinc-950 px-2.5 py-1.5 focus-within:border-zinc-700 ${
-                stageMode ? "shrink-0 mt-1.5" : "mt-2"
-              }`}
+              className={`relative flex flex-col gap-1.5 rounded-lg border bg-zinc-950 px-2.5 py-1.5 transition-colors ${
+                isDraggingFiles
+                  ? "border-orange-500 ring-2 ring-orange-500/30 bg-orange-950/15"
+                  : "border-zinc-800/90 focus-within:border-zinc-700"
+              } ${stageMode ? "shrink-0 mt-1.5" : "mt-2"}`}
+              onDragEnter={handleComposerDragEnter}
+              onDragOver={handleComposerDragOver}
+              onDragLeave={handleComposerDragLeave}
+              onDrop={handleComposerDrop}
             >
+              {hiddenFileInputEl}
+              {attachedFilesPreviewEl}
+              <div className="relative flex items-end gap-2">
               {slashMenuEl}
               {server && (
                 <button
@@ -8912,15 +9264,18 @@ function RowEditor({
                   /
                 </button>
               )}
+              {attachButtonEl}
               <textarea
                 ref={promptRef}
                 className="min-w-0 flex-1 resize-none overflow-y-auto max-h-36 bg-transparent py-0.5 text-[13px] sm:text-[13.5px] leading-relaxed text-zinc-100 outline-none placeholder:text-zinc-600"
                 placeholder={
-                  !server
-                    ? "Add notes, steps, or scratchpad for this focus session…"
-                    : hasSessionOutput
-                      ? `Steer OpenCode on ${targetLabel}… (/ for skills & commands · ⌘↵ to send)`
-                      : `Prompt for ${targetLabel}… (/ for skills & commands · ⌘↵ to run)`
+                  isDraggingFiles
+                    ? "Drop image or document to attach…"
+                    : !server
+                      ? "Add notes, steps, or scratchpad for this focus session…"
+                      : hasSessionOutput
+                        ? `Steer OpenCode on ${targetLabel}… (/ for skills · drop/paste files · ⌘↵ to send)`
+                        : `Prompt for ${targetLabel}… (/ for skills · drop/paste files · ⌘↵ to run)`
                 }
                 rows={1}
                 value={inputVal}
@@ -8938,6 +9293,7 @@ function RowEditor({
                 }}
                 onBlur={flush}
                 onKeyDown={handleComposerKeyDown}
+                onPaste={handleComposerPaste}
               />
               <div className="flex shrink-0 items-center gap-1 pb-0.5 text-[12px]">
                 {!stageMode && (
@@ -9032,6 +9388,7 @@ function RowEditor({
                         ? `▶ Run & Focus →`
                         : "▶ Run"}
                 </button>
+              </div>
               </div>
             </div>
 

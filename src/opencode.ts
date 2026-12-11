@@ -1548,10 +1548,28 @@ export async function fetchOpenCodeSnapshot(linkedSessions = new Set<string>()):
   };
 }
 
+export type OpenCodeFileAttachment = {
+  uri: string;
+  name?: string;
+  mime?: string;
+  size?: number;
+  source?: { type: "inline" } | { type: "uri"; uri: string };
+};
+
+function toApiFileAttachments(files?: OpenCodeFileAttachment[]) {
+  if (!files || files.length === 0) return [];
+  return files.map((f) => ({
+    uri: f.uri,
+    ...(f.name ? { name: f.name } : {}),
+    source: f.source ?? ({ type: "inline" } as const),
+  }));
+}
+
 export async function createAndPromptOpenCodeSession(opts: {
   title?: string;
   directory: string;
   promptText: string;
+  files?: OpenCodeFileAttachment[];
   serverId?: string;
   modelKey?: string;
   onSessionCreated?: (sessionID: string) => void;
@@ -1580,9 +1598,11 @@ export async function createAndPromptOpenCodeSession(opts: {
   const sessionID = created.data.id;
   opts.onSessionCreated?.(sessionID);
 
-  if (opts.promptText.trim()) {
+  if (opts.promptText.trim() || (opts.files && opts.files.length > 0)) {
     try {
-      await sendOpenCodePrompt(sessionID, opts.promptText.trim(), srv.id);
+      await sendOpenCodePrompt(sessionID, opts.promptText.trim(), srv.id, {
+        files: opts.files,
+      });
     } catch (err) {
       await fetch(`${base}/session/${sessionID}`, {
         method: "DELETE",
@@ -1651,6 +1671,7 @@ export async function sendOpenCodePrompt(
     preserveForms?: boolean;
     pendingFormId?: string;
     pendingPermissionId?: string;
+    files?: OpenCodeFileAttachment[];
   },
 ): Promise<void> {
   const srv = resolveServer(serverId);
@@ -1694,6 +1715,7 @@ export async function sendOpenCodePrompt(
     }
   }
 
+  const apiFiles = toApiFileAttachments(opts?.files);
   let dispatched = false;
   let effectiveText = text;
 
@@ -1714,6 +1736,7 @@ export async function sendOpenCodePrompt(
           body: JSON.stringify({
             name: slashName,
             text: restArgs,
+            ...(apiFiles.length > 0 ? { files: apiFiles } : {}),
             ...(matchedSkills.length > 0 ? { skills: matchedSkills } : {}),
             delivery: "steer",
           }),
@@ -1757,6 +1780,7 @@ export async function sendOpenCodePrompt(
       headers: buildServerHeaders(srv, true),
       body: JSON.stringify({
         text: effectiveText,
+        ...(apiFiles.length > 0 ? { files: apiFiles } : {}),
         ...(matchedSkills.length > 0 ? { skills: matchedSkills } : {}),
         delivery: "steer",
       }),
@@ -1885,10 +1909,17 @@ export type SessionStepItem =
       status: "running" | "completed" | "error";
     };
 
+export type SessionTurnFile = {
+  name?: string;
+  mime: string;
+  data?: string;
+};
+
 export type SessionTurn = {
   id: string;
   role: "user" | "assistant";
   text: string;
+  files?: SessionTurnFile[];
   tools: string[];
   steps: SessionStepItem[];
   hasOpaqueReasoning?: boolean;
@@ -1983,6 +2014,11 @@ export async function fetchOpenCodeSessionSummary(
         id?: string;
         type?: string;
         text?: string;
+        files?: Array<{
+          data?: string;
+          mime?: string;
+          name?: string;
+        }>;
         skill?: string;
         name?: string;
         cost?: number;
@@ -2064,12 +2100,20 @@ export async function fetchOpenCodeSessionSummary(
             if (!userParts.includes(pt)) userParts.push(pt);
           }
         }
+        const userFiles: SessionTurnFile[] = (m.files ?? [])
+          .filter((f) => Boolean(f?.mime || f?.name || f?.data))
+          .map((f) => ({
+            name: f.name,
+            mime: f.mime || "application/octet-stream",
+            data: f.data,
+          }));
         const joinedUser = userParts.join("\n\n").trim();
-        if (joinedUser) {
+        if (joinedUser || userFiles.length > 0) {
           groupedTurns.push({
             id: m.id ?? `user_${groupedTurns.length}`,
             role: "user",
             text: joinedUser,
+            ...(userFiles.length > 0 ? { files: userFiles } : {}),
             tools: [],
             steps: [],
             timestamp: m.time?.created,
