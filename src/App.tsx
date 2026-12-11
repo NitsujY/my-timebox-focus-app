@@ -51,6 +51,7 @@ import {
   switchOpenCodeSessionModel,
   syncSessionToJiraIssue,
   verifyAllOpenCodeServers,
+  verifyServerConnection,
   type BacklogSignal,
   type BacklogSuggestion,
   type JiraAssignedIssue,
@@ -420,6 +421,12 @@ export default function App() {
   ocSessionsRef.current = ocSessions;
   const [ocVerifyById, setOcVerifyById] = useState<Record<string, OpenCodeVerifyResult>>({});
   const [ocVerifying, setOcVerifying] = useState(false);
+  const [authPromptServerId, setAuthPromptServerId] = useState<string | null>(null);
+  const [authPromptPass, setAuthPromptPass] = useState("");
+  const [authPromptError, setAuthPromptError] = useState("");
+  const [authPromptSaving, setAuthPromptSaving] = useState(false);
+  const [authPromptShowPass, setAuthPromptShowPass] = useState(false);
+  const dismissedAuthServersRef = useRef<Set<string>>(new Set());
   const [drivingTaskId, setDrivingTaskId] = useState<string | null>(null);
   const [humanSecBy, setHumanSecBy] = useState<Record<string, number>>(() =>
     load("tb_human_sec", {}),
@@ -625,6 +632,36 @@ export default function App() {
     },
     [runVerifyOpenCode],
   );
+
+  useEffect(() => {
+    if (authPromptServerId || view === "settings") return;
+    const hit = ocConfig.servers.find((s) => {
+      if (s.enabled === false) return false;
+      if (dismissedAuthServersRef.current.has(s.id)) return false;
+      return ocVerifyById[s.id]?.error?.includes("401");
+    });
+    if (hit) {
+      setAuthPromptServerId(hit.id);
+      setAuthPromptPass(hit.password || "");
+      setAuthPromptError("");
+      setAuthPromptShowPass(false);
+    }
+  }, [ocVerifyById, ocConfig.servers, authPromptServerId, view]);
+
+  const openOcSettingsOrAuth = useCallback(() => {
+    const hit = ocConfig.servers.find(
+      (s) => s.enabled !== false && ocVerifyById[s.id]?.error?.includes("401"),
+    );
+    if (hit) {
+      dismissedAuthServersRef.current.delete(hit.id);
+      setAuthPromptServerId(hit.id);
+      setAuthPromptPass(hit.password || "");
+      setAuthPromptError("");
+      setAuthPromptShowPass(false);
+      return;
+    }
+    setView("settings");
+  }, [ocConfig.servers, ocVerifyById]);
 
   useEffect(() => {
     if (!token || !projectId) return;
@@ -919,6 +956,53 @@ export default function App() {
     clearTimeout(toastTimer.current);
     toastTimer.current = setTimeout(() => setToast(null), 3000);
   };
+
+  const submitAuthPrompt = useCallback(
+    async (e?: React.FormEvent) => {
+      if (e) e.preventDefault();
+      if (!authPromptServerId || authPromptSaving) return;
+      const srv = ocConfig.servers.find((s) => s.id === authPromptServerId);
+      if (!srv) {
+        setAuthPromptServerId(null);
+        return;
+      }
+      const nextPass = authPromptPass.trim();
+      if (!nextPass) {
+        setAuthPromptError("Please enter the OpenCode password.");
+        return;
+      }
+      setAuthPromptSaving(true);
+      setAuthPromptError("");
+      try {
+        const nextServers = ocConfig.servers.map((s) =>
+          s.id === srv.id ? { ...s, password: nextPass } : s,
+        );
+        const nextCfg: OpenCodeConfig = {
+          ...ocConfig,
+          servers: nextServers,
+          ...(ocConfig.defaultServerId === srv.id ? { password: nextPass } : {}),
+        };
+        saveOpenCodeConfig(nextCfg);
+        setOcConfig(nextCfg);
+        const updatedSrv = { ...srv, password: nextPass };
+        const res = await verifyServerConnection(updatedSrv);
+        if (res.ok) {
+          dismissedAuthServersRef.current.delete(srv.id);
+          setAuthPromptServerId(null);
+          setAuthPromptPass("");
+          setAuthPromptError("");
+          void runVerifyOpenCode(nextCfg);
+          showToast(`Connected to ${srv.name}`);
+        } else {
+          setAuthPromptError(res.error || "Failed to authenticate.");
+        }
+      } finally {
+        setAuthPromptSaving(false);
+      }
+    },
+    [authPromptServerId, authPromptPass, authPromptSaving, ocConfig, runVerifyOpenCode],
+  );
+
 
   const refreshProjectsForServer = useCallback(async (serverId: string) => {
     const srv = ocConfig.servers.find((s) => s.id === serverId);
@@ -2600,7 +2684,7 @@ export default function App() {
             onRefreshJira={() => void runJiraPull()}
             onTrackJiraIssue={(issue, matchedIds) => trackJiraIssue(issue, matchedIds, "backlog")}
             onIgnoreJiraIssue={ignoreJiraIssue}
-            onOpenOcSettings={() => setView("settings")}
+            onOpenOcSettings={openOcSettingsOrAuth}
             humanSecBy={humanSecBy}
             agentSecBy={agentSecBy}
             onToggle={toggleRow}
@@ -2679,7 +2763,7 @@ export default function App() {
             queuedTasks={queuedForAgentTasks}
             autoRunQueued={ocConfig.autoRunQueued}
             onRunQueued={() => void runQueuedTasks()}
-            onOpenOcSettings={() => setView("settings")}
+            onOpenOcSettings={openOcSettingsOrAuth}
             humanSecBy={humanSecBy}
             agentSecBy={agentSecBy}
             onToggle={toggleRow}
@@ -2716,6 +2800,128 @@ export default function App() {
           />
         )}
       </main>
+      {authPromptServerId && (() => {
+        const srv = ocConfig.servers.find((s) => s.id === authPromptServerId);
+        if (!srv) return null;
+        const copyCmd =
+          `python3 -c 'import json,os; print(json.load(open(os.path.expanduser("~/.config/opencode/service.json")))["password"], end="")' | pbcopy`;
+        const dismiss = () => {
+          dismissedAuthServersRef.current.add(srv.id);
+          setAuthPromptServerId(null);
+          setAuthPromptError("");
+        };
+        return (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs"
+            onClick={dismiss}
+          >
+            <form
+              onSubmit={(e) => void submitAuthPrompt(e)}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-md rounded-xl border border-zinc-800 bg-zinc-900 p-5 shadow-2xl space-y-4"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <h2 className="text-sm font-semibold text-zinc-100">
+                    OpenCode Password Required — {srv.name}
+                  </h2>
+                  <p className="mt-1 text-xs text-zinc-400">
+                    <span className="font-mono text-zinc-300">{resolveOpenCodeBase(srv.endpoint)}</span>{" "}
+                    returned HTTP 401. Paste your password to connect and run queued tasks.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={dismiss}
+                  className="rounded px-1.5 py-0.5 text-xs text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
+                  aria-label="Dismiss"
+                >
+                  ✕
+                </button>
+              </div>
+
+              {srv.id === "local" && (
+                <div className="rounded-lg border border-zinc-800 bg-zinc-950/90 p-2.5 text-[11px] text-zinc-400 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span>
+                      Find it in <code className="text-zinc-200">~/.config/opencode/service.json</code>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(copyCmd);
+                        showToast("Copied command to clipboard");
+                      }}
+                      className="rounded border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[10.5px] font-medium text-zinc-200 hover:bg-zinc-800"
+                    >
+                      Copy terminal cmd
+                    </button>
+                  </div>
+                  <div className="truncate font-mono text-[10px] text-zinc-500 select-all">
+                    {copyCmd}
+                  </div>
+                </div>
+              )}
+
+              <div className="space-y-1.5">
+                <label className="block text-xs font-medium text-zinc-300">Password</label>
+                <div className="flex items-center gap-2">
+                  <input
+                    type={authPromptShowPass ? "text" : "password"}
+                    value={authPromptPass}
+                    onChange={(e) => {
+                      setAuthPromptPass(e.target.value);
+                      if (authPromptError) setAuthPromptError("");
+                    }}
+                    placeholder="Paste OpenCode password…"
+                    autoFocus
+                    className="flex-1 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-orange-500 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setAuthPromptShowPass((v) => !v)}
+                    className="rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-2 text-[11px] text-zinc-400 hover:text-zinc-200"
+                  >
+                    {authPromptShowPass ? "Hide" : "Show"}
+                  </button>
+                </div>
+                {authPromptError && (
+                  <p className="text-[11px] text-red-400">{authPromptError}</p>
+                )}
+              </div>
+
+              <div className="flex items-center justify-between gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    dismiss();
+                    setView("settings");
+                  }}
+                  className="text-xs text-zinc-400 hover:text-zinc-200"
+                >
+                  Open Settings →
+                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={dismiss}
+                    className="rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800"
+                  >
+                    Not now
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={authPromptSaving}
+                    className="rounded-lg bg-orange-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-orange-500 disabled:opacity-50"
+                  >
+                    {authPromptSaving ? "Connecting…" : "Save & Connect"}
+                  </button>
+                </div>
+              </div>
+            </form>
+          </div>
+        );
+      })()}
       {showRef && <RefPanel onClose={() => setShowRef(false)} />}
       {toastEl}
     </div>
