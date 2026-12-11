@@ -1839,6 +1839,7 @@ export default function App() {
 
   const launchingQueueRef = useRef<Set<string>>(new Set());
   const queueFailCooldownRef = useRef<Map<string, number>>(new Map());
+  const queueRetryTimerRef = useRef<number | null>(null);
   const autoPilotFailedRef = useRef<Set<string>>(new Set());
 
   // ponytail: single sequential auto-loop reuses handToAgent + native OpenCode question tool
@@ -1847,23 +1848,39 @@ export default function App() {
   const runQueuedTasks = useCallback(
     async (list: Task[] = queuedForAgentTasks) => {
       if (!ocConnected) return;
+      if (queueRetryTimerRef.current !== null) {
+        window.clearTimeout(queueRetryTimerRef.current);
+        queueRetryTimerRef.current = null;
+      }
       const now = Date.now();
+      let earliestRetryMs = Infinity;
       for (const t of list) {
         if (launchingQueueRef.current.has(t.id)) continue;
-        const lastFailed = queueFailCooldownRef.current.get(t.id) ?? 0;
-        if (now - lastFailed < 60_000) continue;
         const meta = parseTaskDescription(t.description);
         const srv = resolveServer(meta.server || ocConfig.defaultServerId, ocConfig);
         if (!ocServerOnlineById[srv.id]) continue;
+        const lastFailed = queueFailCooldownRef.current.get(t.id) ?? 0;
+        const elapsed = now - lastFailed;
+        if (elapsed < 60_000) {
+          earliestRetryMs = Math.min(earliestRetryMs, 60_000 - elapsed);
+          continue;
+        }
         launchingQueueRef.current.add(t.id);
         try {
           await handToAgent(t, undefined, srv.id, undefined, undefined, undefined, true);
           queueFailCooldownRef.current.delete(t.id);
         } catch {
           queueFailCooldownRef.current.set(t.id, Date.now());
+          earliestRetryMs = Math.min(earliestRetryMs, 60_000);
         } finally {
           launchingQueueRef.current.delete(t.id);
         }
+      }
+      if (Number.isFinite(earliestRetryMs)) {
+        queueRetryTimerRef.current = window.setTimeout(() => {
+          queueRetryTimerRef.current = null;
+          void runQueuedTasksRef.current();
+        }, Math.max(1000, earliestRetryMs + 250));
       }
     },
     [ocConnected, queuedForAgentTasks, handToAgent, ocConfig, ocServerOnlineById],
@@ -1877,11 +1894,29 @@ export default function App() {
     [queuedForAgentTasks],
   );
 
+  const onlineServersKey = useMemo(
+    () =>
+      Object.entries(ocServerOnlineById)
+        .filter(([, ok]) => ok)
+        .map(([id]) => id)
+        .sort()
+        .join(","),
+    [ocServerOnlineById],
+  );
+
   useEffect(() => {
     if (ocConnected && ocConfig.autoRunQueued && queuedForAgentTasks.length > 0) {
       void runQueuedTasksRef.current(queuedForAgentTasks);
     }
-  }, [ocConnected, ocConfig.autoRunQueued, queuedKey]);
+  }, [ocConnected, ocConfig.autoRunQueued, ocConfig.defaultServerId, onlineServersKey, queuedKey]);
+
+  useEffect(() => {
+    return () => {
+      if (queueRetryTimerRef.current !== null) {
+        window.clearTimeout(queueRetryTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!autoPilot || !ocConnected) return;
@@ -8525,6 +8560,15 @@ function RowEditor({
                             className="rounded border border-zinc-800 bg-zinc-900 px-2 py-0.5 text-[11px] text-zinc-300 hover:bg-zinc-800 hover:text-zinc-100"
                           >
                             ↓ Backlog
+                          </button>
+                        )}
+                        {isTargetServerOnline && (
+                          <button
+                            type="button"
+                            onClick={submitToAgent}
+                            className="rounded bg-orange-600 px-2 py-0.5 font-medium text-white hover:bg-orange-500"
+                          >
+                            Start now →
                           </button>
                         )}
                         <button
