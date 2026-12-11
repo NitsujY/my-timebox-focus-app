@@ -3,3 +3,6 @@ dist
 dev-dist
 *.tsbuildinfo
 .opencode
+.env
+.env.*
+!.env.example

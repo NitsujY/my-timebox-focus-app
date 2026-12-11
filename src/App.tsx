@@ -2717,7 +2717,12 @@ function Connect({
       else setProjects(ps); // no projects at all — show the (empty) list
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
-      if (false) {
+      const ocCfg = loadOpenCodeConfig();
+      const isConfiguredOpenCodePass =
+        Boolean(cleanToken) &&
+        (ocCfg.password?.trim() === cleanToken ||
+          ocCfg.servers.some((s) => s.password?.trim() === cleanToken));
+      if (isConfiguredOpenCodePass) {
         setErr(
           "That's your OpenCode password — paste your Todoist API token here (or click Connect with Todoist above).",
         );
