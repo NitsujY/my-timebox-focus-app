@@ -119,3 +119,30 @@ test('file attachments serialize cleanly for V2 prompt and parse in summary', as
   assert.equal(summary.turns.length, 1);
   assert.deepEqual(summary.turns[0].files, [{ name: 'shot.png', mime: 'image/png', data: 'AAAA' }]);
 });
+
+
+test('directory-scoped skills are fetched and attached on session start', async (t) => {
+  const writes = [];
+  t.mock.method(globalThis, 'fetch', async (url, opts) => {
+    const u = new URL(url, 'http://localhost');
+    const path = u.pathname;
+    if (opts?.method === 'POST') {
+      writes.push([path.split('/').pop(), opts.body && JSON.parse(opts.body)]);
+      return Response.json({ data: { id: 'ses_skill' } });
+    }
+    if (path.endsWith('/skill')) {
+      const dir = u.searchParams.get('location[directory]');
+      const data = dir === '/repo/project-a'
+        ? [{ id: 'guide', name: 'guide' }, { id: 'local-only', name: 'local-only' }]
+        : [{ id: 'guide', name: 'guide' }];
+      return Response.json({ data });
+    }
+    return Response.json({ data: [] });
+  });
+
+  await createAndPromptOpenCodeSession({
+    directory: '/repo/project-a',
+    promptText: '/local-only run check',
+  });
+  assert.deepEqual(writes[1][1].skills, [{ id: 'local-only' }]);
+});

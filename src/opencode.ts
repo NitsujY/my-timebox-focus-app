@@ -1295,9 +1295,17 @@ type ServerCatalogEntry = {
 
 const serverSlashCatalogCache = new Map<string, ServerCatalogEntry>();
 
-export function getCachedSlashItems(serverId?: string): OpenCodeSlashItem[] {
+function slashCacheKey(serverId: string, directory?: string): string {
+  return `${serverId}::${directory?.trim() || ""}`;
+}
+
+export function getCachedSlashItems(serverId?: string, directory?: string): OpenCodeSlashItem[] {
   const srv = resolveServer(serverId);
-  return serverSlashCatalogCache.get(srv.id)?.items ?? BUILTIN_TOOL_SLASH_ITEMS;
+  return (
+    serverSlashCatalogCache.get(slashCacheKey(srv.id, directory))?.items ??
+    serverSlashCatalogCache.get(slashCacheKey(srv.id))?.items ??
+    BUILTIN_TOOL_SLASH_ITEMS
+  );
 }
 
 export async function fetchSlashItemsForServer(
@@ -1306,7 +1314,7 @@ export async function fetchSlashItemsForServer(
   force = false,
 ): Promise<OpenCodeSlashItem[]> {
   const srv = resolveServer(serverId);
-  const cacheKey = srv.id;
+  const cacheKey = slashCacheKey(srv.id, directory);
   const cached = serverSlashCatalogCache.get(cacheKey);
   if (!force && cached && Date.now() - cached.fetchedAt < 60_000) {
     return cached.items;
@@ -1602,6 +1610,7 @@ export async function createAndPromptOpenCodeSession(opts: {
     try {
       await sendOpenCodePrompt(sessionID, opts.promptText.trim(), srv.id, {
         files: opts.files,
+        directory: opts.directory,
       });
     } catch (err) {
       await fetch(`${base}/session/${sessionID}`, {
@@ -1672,6 +1681,7 @@ export async function sendOpenCodePrompt(
     pendingFormId?: string;
     pendingPermissionId?: string;
     files?: OpenCodeFileAttachment[];
+    directory?: string;
   },
 ): Promise<void> {
   const srv = resolveServer(serverId);
@@ -1697,10 +1707,13 @@ export async function sendOpenCodePrompt(
 
   // Ensure command & skill catalog is warm when user uses `/` or `@`
   const trimmed = text.trim();
-  if ((trimmed.includes("/") || trimmed.includes("@")) && !serverSlashCatalogCache.has(srv.id)) {
-    await fetchSlashItemsForServer(srv.id).catch(() => {});
+  const dir = opts?.directory?.trim() || undefined;
+  const cacheKey = slashCacheKey(srv.id, dir);
+  const fallbackKey = slashCacheKey(srv.id);
+  if ((trimmed.includes("/") || trimmed.includes("@")) && !serverSlashCatalogCache.has(cacheKey)) {
+    await fetchSlashItemsForServer(srv.id, dir).catch(() => {});
   }
-  const catalog = serverSlashCatalogCache.get(srv.id);
+  const catalog = serverSlashCatalogCache.get(cacheKey) ?? serverSlashCatalogCache.get(fallbackKey);
 
   // Detect any `/skill-id` or `@skill-id` mentions that match registered skills on this server
   const skillIdSet = new Set<string>();

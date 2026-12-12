@@ -1705,6 +1705,7 @@ export default function App() {
               pendingFormId: existingLive?.form?.id,
               pendingPermissionId: existingLive?.permission?.id,
               files,
+              directory: existingLive?.directory || resolveRepoDir(repoLabel, serverId, ocProjectsByServer[serverId] ?? []),
             });
           } catch (promptErr) {
             const errStr = String(promptErr);
@@ -2178,7 +2179,10 @@ export default function App() {
       invalidateSessionSummary(live.id);
       if (steerPrompt?.trim()) {
         try {
-          await sendOpenCodePrompt(live.id, steerPrompt.trim(), live.serverId, { preserveForms: true });
+          await sendOpenCodePrompt(live.id, steerPrompt.trim(), live.serverId, {
+            preserveForms: true,
+            directory: live.directory,
+          });
         } catch {
           showToast("Answer accepted; follow-up message failed");
           return true;
@@ -3756,10 +3760,41 @@ function FocusView({
   const [isResizing, setIsResizing] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(expandedId);
   const [mobileShowStage, setMobileShowStage] = useState(false);
+  const [composeTarget, setComposeTarget] = useState<"focus" | "buffer" | null>(null);
 
   useEffect(() => {
     if (expandedId) setSelectedId(expandedId);
   }, [expandedId]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (
+        e.metaKey ||
+        e.ctrlKey ||
+        e.altKey ||
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement ||
+        e.target instanceof HTMLSelectElement ||
+        (e.target as HTMLElement)?.isContentEditable
+      ) {
+        return;
+      }
+      const k = e.key.toLowerCase();
+      if (k === "n") {
+        e.preventDefault();
+        setTriageOpen(false);
+        setComposeTarget("focus");
+        setMobileShowStage(true);
+      } else if (k === "b" && bufferId) {
+        e.preventDefault();
+        setTriageOpen(false);
+        setComposeTarget("buffer");
+        setMobileShowStage(true);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [bufferId]);
 
   const runTriage = useCallback(async () => {
     if (backlogTasks.length === 0) return;
@@ -4404,44 +4439,50 @@ function FocusView({
               </ul>
             )}
 
-            <AddRow
-              defaultToLastWorkableTarget
-              ocConnected={ocConnected}
-              ocServers={ocServers}
-              ocServerOnlineById={ocServerOnlineById}
-              ocModelsByServer={ocModelsByServer}
-              favoriteModels={favoriteModels}
-              favoriteProjects={favoriteProjects}
-              ocProjectsByServer={ocProjectsByServer}
-              onAddProject={onAddProject}
-              onRefreshProjects={onRefreshProjects}
-              defaultServerId={defaultServerId}
-              label="Add to Focus"
-              placeholder="What needs your focus? (@project, 25m, p1)"
-              hotkey="n"
-              sections={sections}
-              onAdd={(raw, extra) => onAdd(raw, focusId, { ...extra, targetRole: "focus" })}
-            />
+            <button
+              type="button"
+              onClick={() => {
+                setTriageOpen(false);
+                setComposeTarget("focus");
+                setMobileShowStage(true);
+              }}
+              className={`flex min-h-11 w-full items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left text-[13px] transition-all duration-150 active:scale-[0.99] ${
+                composeTarget === "focus"
+                  ? "border-orange-500/60 bg-orange-950/20 text-zinc-100"
+                  : "border-zinc-800/80 bg-zinc-900/30 text-zinc-400 hover:border-zinc-700 hover:bg-zinc-900/80 hover:text-zinc-100"
+              }`}
+            >
+              <span className="flex items-center gap-2 font-medium">
+                <span className="text-orange-500">+</span>
+                <span>Add to Focus</span>
+              </span>
+              <kbd className="rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 font-mono text-[10px] uppercase text-zinc-500">
+                n
+              </kbd>
+            </button>
 
             {bufferId && (
-              <AddRow
-                defaultToLastWorkableTarget
-                ocConnected={ocConnected}
-                ocServers={ocServers}
-                ocServerOnlineById={ocServerOnlineById}
-                ocModelsByServer={ocModelsByServer}
-                favoriteModels={favoriteModels}
-                favoriteProjects={favoriteProjects}
-                ocProjectsByServer={ocProjectsByServer}
-                onAddProject={onAddProject}
-                onRefreshProjects={onRefreshProjects}
-                defaultServerId={defaultServerId}
-                label="Add to Buffer"
-                placeholder="Add to buffer… (@project, 25m, p1)"
-                hotkey="b"
-                sections={sections}
-                onAdd={(raw, extra) => onAdd(raw, bufferId, extra)}
-              />
+              <button
+                type="button"
+                onClick={() => {
+                  setTriageOpen(false);
+                  setComposeTarget("buffer");
+                  setMobileShowStage(true);
+                }}
+                className={`flex min-h-11 w-full items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left text-[13px] transition-all duration-150 active:scale-[0.99] ${
+                  composeTarget === "buffer"
+                    ? "border-orange-500/60 bg-orange-950/20 text-zinc-100"
+                    : "border-zinc-800/80 bg-zinc-900/30 text-zinc-400 hover:border-zinc-700 hover:bg-zinc-900/80 hover:text-zinc-100"
+                }`}
+              >
+                <span className="flex items-center gap-2 font-medium">
+                  <span className="text-orange-500">+</span>
+                  <span>Add to Buffer</span>
+                </span>
+                <kbd className="rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 font-mono text-[10px] uppercase text-zinc-500">
+                  b
+                </kbd>
+              </button>
             )}
           </section>
 
@@ -4532,24 +4573,63 @@ function FocusView({
         {/* RIGHT MAIN STAGE WORKSPACE */}
         <div
           className={`min-w-0 flex-1 min-h-0 flex flex-col md:h-full ${
-            mobileShowStage && (selectedTask || triageOpen) ? "block" : "hidden md:flex"
+            mobileShowStage && (selectedTask || triageOpen || composeTarget) ? "block" : "hidden md:flex"
           }`}
         >
-          {mobileShowStage && (selectedTask || triageOpen) && (
+          {mobileShowStage && (selectedTask || triageOpen || composeTarget) && (
             <button
               type="button"
               onClick={() => {
                 setMobileShowStage(false);
                 setTriageOpen(false);
+                setComposeTarget(null);
               }}
-              className="mb-2 inline-flex items-center gap-1.5 text-[12px] font-medium text-orange-400 md:hidden"
+              className="mb-2 inline-flex min-h-11 items-center gap-1.5 text-[12px] font-medium text-orange-400 md:hidden"
             >
               ← Back to Focus queues
               {laneNeedsYou.length > 0 ? ` (${laneNeedsYou.length} waiting)` : ""}
             </button>
           )}
 
-          {triageOpen && backlogTasks.length > 0 ? (
+          {composeTarget ? (
+            <AddRow
+              key={composeTarget}
+              alwaysOpen
+              stageMode
+              draftKey={composeTarget === "buffer" ? "tb_draft_buffer" : "tb_draft_focus"}
+              defaultToLastWorkableTarget
+              ocConnected={ocConnected}
+              ocServers={ocServers}
+              ocServerOnlineById={ocServerOnlineById}
+              ocModelsByServer={ocModelsByServer}
+              favoriteModels={favoriteModels}
+              favoriteProjects={favoriteProjects}
+              ocProjectsByServer={ocProjectsByServer}
+              onAddProject={onAddProject}
+              onRefreshProjects={onRefreshProjects}
+              defaultServerId={defaultServerId}
+              label={composeTarget === "buffer" ? "New Buffer Task" : "New Focus Task"}
+              placeholder={
+                composeTarget === "buffer"
+                  ? "Describe the buffer task or agent prompt… (@project, 25m, p1)"
+                  : "Describe what needs your focus or write a prompt for OpenCode… (@project, 25m, p1)"
+              }
+              sections={sections}
+              onCancel={() => {
+                setComposeTarget(null);
+                setMobileShowStage(false);
+              }}
+              onCreated={() => {
+                setComposeTarget(null);
+                setMobileShowStage(false);
+              }}
+              onAdd={(raw, extra) =>
+                composeTarget === "buffer" && bufferId
+                  ? onAdd(raw, bufferId, extra)
+                  : onAdd(raw, focusId, { ...extra, targetRole: "focus" })
+              }
+            />
+          ) : triageOpen && backlogTasks.length > 0 ? (
             <TriageStage
               suggestions={triageData?.suggestions ?? []}
               loading={triageLoading}
@@ -4639,7 +4719,17 @@ function FocusView({
               <p className="mt-1 text-[13px] text-zinc-500">
                 Add a task in the left sidebar or pull tasks from your Backlog to begin.
               </p>
-              <div className="mt-4 flex items-center justify-center gap-2">
+              <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setComposeTarget("focus");
+                    setMobileShowStage(true);
+                  }}
+                  className="min-h-11 rounded-md border border-zinc-700 bg-zinc-900 px-3.5 py-2 text-[13px] font-medium text-zinc-100 hover:border-zinc-600 hover:bg-zinc-800"
+                >
+                  + New Focus Task <span className="ml-1 font-mono text-[11px] text-zinc-500">(n)</span>
+                </button>
                 {backlogTasks.length > 0 && (
                   <button
                     type="button"
@@ -9862,6 +9952,10 @@ function AddRow({
   hotkey,
   alwaysOpen,
   inline,
+  stageMode = false,
+  draftKey,
+  onCancel,
+  onCreated,
   disableAgentAction = false,
   defaultToLastWorkableTarget = false,
   ocConnected = false,
@@ -9882,6 +9976,10 @@ function AddRow({
   hotkey?: string;
   alwaysOpen?: boolean;
   inline?: boolean;
+  stageMode?: boolean;
+  draftKey?: string;
+  onCancel?: () => void;
+  onCreated?: () => void;
   disableAgentAction?: boolean;
   defaultToLastWorkableTarget?: boolean;
   ocConnected?: boolean;
@@ -9898,8 +9996,8 @@ function AddRow({
   onAdd: (raw: string, extra?: AddExtra) => void;
 }) {
   const [open, setOpen] = useState(!!alwaysOpen);
-  const [v, setV] = useState("");
-  const [showDetails, setShowDetails] = useState(false);
+  const [v, setV] = useState(() => (draftKey ? load(draftKey, "") : ""));
+  const [showDetails, setShowDetails] = useState(stageMode);
   const [titleOverride, setTitleOverride] = useState("");
   const initialTarget = defaultToLastWorkableTarget
     ? resolveLastWorkableTarget(ocServers, ocServerOnlineById, defaultServerId)
@@ -9967,10 +10065,25 @@ function AddRow({
   const isAgentComposer = Boolean(effectiveServerId) && !inline;
 
   useEffect(() => {
+    if (draftKey) {
+      save(draftKey, v);
+    }
+  }, [draftKey, v]);
+
+  useEffect(() => {
     if (!open) return;
-    if (isAgentComposer) promptRef.current?.focus();
+    if (isAgentComposer || stageMode) promptRef.current?.focus();
     else inputRef.current?.focus();
-  }, [open, isAgentComposer]);
+  }, [open, isAgentComposer, stageMode]);
+
+  useEffect(() => {
+    const el = promptRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    const maxPx = stageMode ? Math.round(window.innerHeight * 0.45) : 240;
+    const minPx = stageMode ? 150 : 54;
+    el.style.height = `${Math.max(minPx, Math.min(el.scrollHeight, maxPx))}px`;
+  }, [v, open, isAgentComposer, stageMode]);
   const activeSrvObj =
     ocServers.find((s) => s.id === (effectiveServerId || defaultServerId)) ?? ocServers[0];
   const discoveredProjects = ocProjectsByServer?.[effectiveServerId || defaultServerId] ?? [];
@@ -9990,6 +10103,117 @@ function AddRow({
   const targetLabel = effectiveRepo
     ? `${effectiveServerId || "agent"}/${shortRepo(effectiveRepo)}`
     : effectiveServerId || "Human";
+  const effectiveRepoDir = effectiveRepo
+    ? resolveRepoDir(effectiveRepo, effectiveServerId || defaultServerId, discoveredProjects)
+    : activeSrvObj?.defaultDir;
+
+  // Slash (`/`) commands, skills & tools autocomplete state for AddRow
+  const [slashItems, setSlashItems] = useState<OpenCodeSlashItem[]>(() =>
+    getCachedSlashItems(effectiveServerId || defaultServerId, effectiveRepoDir),
+  );
+  const [slashIndex, setSlashIndex] = useState(0);
+  const [slashDismissedFor, setSlashDismissedFor] = useState<string | null>(null);
+  const [forceSlashOpen, setForceSlashOpen] = useState(false);
+
+  useEffect(() => {
+    if (!open || !isAgentComposer || !effectiveServerId) return;
+    let cancelled = false;
+    void fetchSlashItemsForServer(effectiveServerId, effectiveRepoDir).then((items) => {
+      if (!cancelled) setSlashItems(items);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, isAgentComposer, effectiveServerId, effectiveRepoDir]);
+
+  const activeSlashToken = useMemo(() => {
+    if (!isAgentComposer || !effectiveServerId) return null;
+    const m = v.match(/(?:^|\s)\/([a-zA-Z0-9_:-]*)$/);
+    if (m) {
+      return { query: m[1] ?? "", fullToken: `/${m[1] ?? ""}` };
+    }
+    if (forceSlashOpen) {
+      return { query: "", fullToken: "" };
+    }
+    return null;
+  }, [v, isAgentComposer, effectiveServerId, forceSlashOpen]);
+
+  const filteredSlashItems = useMemo(() => {
+    if (!activeSlashToken) return [];
+    const q = activeSlashToken.query.toLowerCase();
+    if (!q) return slashItems.slice(0, 12);
+    const scored = slashItems
+      .map((item) => {
+        const idLower = item.id.toLowerCase();
+        const nameLower = item.name.toLowerCase();
+        const descLower = item.description.toLowerCase();
+        if (idLower === q) return { item, score: 0 };
+        if (idLower.startsWith(q)) return { item, score: 1 };
+        if (nameLower.startsWith(q)) return { item, score: 2 };
+        if (idLower.includes(q) || nameLower.includes(q)) return { item, score: 3 };
+        if (descLower.includes(q)) return { item, score: 4 };
+        return null;
+      })
+      .filter((x): x is { item: OpenCodeSlashItem; score: number } => x !== null);
+    scored.sort((a, b) => a.score - b.score || a.item.id.localeCompare(b.item.id));
+    return scored.slice(0, 10).map((x) => x.item);
+  }, [activeSlashToken, slashItems]);
+
+  const isSlashMenuOpen = Boolean(
+    isAgentComposer &&
+      effectiveServerId &&
+      activeSlashToken &&
+      filteredSlashItems.length > 0 &&
+      slashDismissedFor !== v,
+  );
+
+  useEffect(() => {
+    setSlashIndex(0);
+  }, [activeSlashToken?.query, isSlashMenuOpen]);
+
+  const applySlashSelection = (item: OpenCodeSlashItem) => {
+    const replacement = `/${item.id} `;
+    let nextVal: string;
+    if (v.match(/(?:^|\s)\/[a-zA-Z0-9_:-]*$/)) {
+      nextVal = v.replace(/\/([a-zA-Z0-9_:-]*)$/, replacement);
+    } else {
+      const prefix = v && !v.endsWith(" ") ? `${v} ` : v;
+      nextVal = `${prefix}${replacement}`;
+    }
+    setV(nextVal);
+    setForceSlashOpen(false);
+    setSlashDismissedFor(nextVal);
+    window.requestAnimationFrame(() => {
+      const el = promptRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(nextVal.length, nextVal.length);
+      }
+    });
+  };
+
+  const handleToggleSlashButton = () => {
+    if (isSlashMenuOpen) {
+      setForceSlashOpen(false);
+      setSlashDismissedFor(v);
+      return;
+    }
+    setSlashDismissedFor(null);
+    if (!v.match(/(?:^|\s)\/[a-zA-Z0-9_:-]*$/)) {
+      const nextVal = v && !v.endsWith(" ") ? `${v} /` : `${v}/`;
+      setV(nextVal);
+      window.requestAnimationFrame(() => {
+        const el = promptRef.current;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(nextVal.length, nextVal.length);
+        }
+      });
+    } else {
+      setForceSlashOpen(true);
+      promptRef.current?.focus();
+    }
+  };
 
   const handleAddCustomFolder = () => {
     const rawDir = customFolderDir.trim();
@@ -10013,11 +10237,17 @@ function AddRow({
   };
 
   const closeComposer = () => {
-    setV("");
+    if (!stageMode) {
+      setV("");
+      if (draftKey) save(draftKey, "");
+    }
     setTitleOverride("");
-    setShowDetails(false);
+    setShowDetails(stageMode);
     setShowCustomFolder(false);
+    setForceSlashOpen(false);
+    setSlashDismissedFor(null);
     if (!alwaysOpen) setOpen(false);
+    onCancel?.();
   };
 
   const submit = (mode: "save" | "drive" | "agent" = "save") => {
@@ -10064,7 +10294,9 @@ function AddRow({
       skipParse,
     });
     setV("");
+    if (draftKey) save(draftKey, "");
     setTitleOverride("");
+    onCreated?.();
     userTouchedTargetRef.current = false;
     if (defaultToLastWorkableTarget) {
       const next = resolveLastWorkableTarget(ocServers, ocServerOnlineById, defaultServerId);
@@ -10122,25 +10354,112 @@ function AddRow({
       className={
         inline
           ? "min-w-0 flex-1 py-1"
-          : "mt-1.5 overflow-hidden rounded-lg border border-zinc-700/80 bg-zinc-900/90 shadow-lg shadow-black/40 transition-colors focus-within:border-zinc-600"
+          : stageMode
+            ? "flex flex-1 min-h-0 flex-col justify-between rounded-xl border border-zinc-800 bg-zinc-950/90 shadow-2xl shadow-black/50 transition-colors focus-within:border-zinc-700"
+            : "mt-1.5 overflow-hidden rounded-lg border border-zinc-700/80 bg-zinc-900/90 shadow-lg shadow-black/40 transition-colors focus-within:border-zinc-600"
       }
     >
+      {stageMode && (
+        <div className="flex items-center justify-between gap-3 border-b border-zinc-800/80 px-5 py-3">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <span className="h-2 w-2 shrink-0 rounded-full bg-orange-500" />
+            <h2 className="truncate text-[15px] font-semibold text-zinc-100">
+              {label || "New Task"}
+            </h2>
+            <span className="hidden sm:inline-block rounded border border-zinc-800 bg-zinc-900 px-2 py-0.5 font-mono text-[10.5px] text-zinc-400">
+              {targetLabel}
+            </span>
+          </div>
+          <div className="flex shrink-0 items-center gap-2">
+            {v.trim() && (
+              <button
+                type="button"
+                onClick={() => {
+                  setV("");
+                  if (draftKey) save(draftKey, "");
+                  promptRef.current?.focus();
+                }}
+                className="min-h-9 rounded px-2.5 text-[12px] text-zinc-500 hover:bg-zinc-900 hover:text-zinc-300"
+              >
+                Clear draft
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={closeComposer}
+              className="inline-flex min-h-11 min-w-11 items-center justify-center rounded-md border border-zinc-800 bg-zinc-900/80 px-2.5 text-[12px] text-zinc-400 hover:border-zinc-700 hover:text-zinc-100"
+              title="Close composer (Esc)"
+              aria-label="Close composer"
+            >
+              Esc ✕
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Row 1: Prompt-first input for Agent targets, Task Title for Human */}
-      <div className={`flex items-start gap-1.5 ${inline ? "" : "px-3 pt-2.5 pb-2"}`}>
-        {isAgentComposer ? (
+      <div
+        className={`flex items-start gap-1.5 ${
+          inline ? "" : stageMode ? "flex-1 px-5 pt-4 pb-3" : "px-3 pt-2.5 pb-2"
+        }`}
+      >
+        {isAgentComposer || stageMode ? (
           <textarea
             ref={promptRef}
-            rows={2}
-            className="min-w-0 flex-1 resize-y bg-transparent text-[13px] leading-relaxed text-zinc-100 outline-none placeholder:text-zinc-500"
-            placeholder={`Prompt for ${targetLabel}… (title auto-generated)`}
+            rows={stageMode ? 6 : 2}
+            className={`min-w-0 flex-1 resize-none bg-transparent leading-relaxed text-zinc-100 outline-none placeholder:text-zinc-500 ${
+              stageMode ? "text-[14.5px]" : "text-[13px]"
+            }`}
+            placeholder={
+              effectiveServerId
+                ? `Prompt for ${targetLabel}… (/ for skills, title auto-generated)`
+                : placeholder
+            }
             value={v}
-            onChange={(e) => setV(e.target.value)}
+            onChange={(e) => {
+              setV(e.target.value);
+              setForceSlashOpen(false);
+            }}
             onKeyDown={(e) => {
+              if (isSlashMenuOpen && filteredSlashItems.length > 0) {
+                if (e.key === "ArrowDown") {
+                  e.preventDefault();
+                  setSlashIndex((i) => (i + 1) % filteredSlashItems.length);
+                  return;
+                }
+                if (e.key === "ArrowUp") {
+                  e.preventDefault();
+                  setSlashIndex(
+                    (i) => (i - 1 + filteredSlashItems.length) % filteredSlashItems.length,
+                  );
+                  return;
+                }
+                if (
+                  e.key === "Tab" ||
+                  (e.key === "Enter" && !e.metaKey && !e.ctrlKey && !e.shiftKey)
+                ) {
+                  const picked = filteredSlashItems[slashIndex] ?? filteredSlashItems[0];
+                  if (picked) {
+                    e.preventDefault();
+                    applySlashSelection(picked);
+                    return;
+                  }
+                }
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setForceSlashOpen(false);
+                  setSlashDismissedFor(v);
+                  return;
+                }
+              }
               if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
                 e.preventDefault();
+                setForceSlashOpen(false);
                 submit(disableAgentAction ? "save" : "agent");
               } else if (e.key === "Enter" && !e.shiftKey) {
                 e.preventDefault();
+                setForceSlashOpen(false);
                 submit("save");
               } else if (e.key === "Escape") {
                 e.preventDefault();
@@ -10185,6 +10504,63 @@ function AddRow({
           </button>
         )}
       </div>
+
+      {isSlashMenuOpen && (
+        <div
+          role="listbox"
+          aria-label="Slash commands, skills, and tools"
+          className="mx-2 mb-2 max-h-52 overflow-y-auto rounded-lg border border-zinc-700/90 bg-zinc-950 p-1 shadow-xl"
+        >
+          <div className="mb-1 flex items-center justify-between border-b border-zinc-800/80 px-2 py-1 font-mono text-[10px] uppercase tracking-wider text-zinc-500">
+            <span>Commands · Skills · Tools ({effectiveServerId})</span>
+            <span>↑↓ · ↵/Tab · Esc</span>
+          </div>
+          {filteredSlashItems.map((item, idx) => {
+            const active = idx === slashIndex;
+            const badgeCls =
+              item.kind === "command"
+                ? "border-orange-500/40 bg-orange-950/50 text-orange-300"
+                : item.kind === "skill"
+                  ? "border-sky-500/40 bg-sky-950/50 text-sky-300"
+                  : "border-emerald-500/40 bg-emerald-950/50 text-emerald-300";
+            return (
+              <button
+                key={`${item.kind}:${item.id}`}
+                type="button"
+                role="option"
+                aria-selected={active}
+                onMouseEnter={() => setSlashIndex(idx)}
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  applySlashSelection(item);
+                }}
+                className={`flex w-full items-start justify-between gap-2 rounded-md px-2 py-1.5 text-left transition-colors ${
+                  active ? "bg-zinc-800/90 text-zinc-100" : "text-zinc-300 hover:bg-zinc-900"
+                }`}
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5">
+                    <span className="font-mono text-[12px] font-semibold text-orange-400">
+                      /{item.id}
+                    </span>
+                    {item.argHint && (
+                      <span className="font-mono text-[10.5px] text-zinc-500">
+                        {item.argHint}
+                      </span>
+                    )}
+                  </div>
+                  <p className="truncate text-[11px] text-zinc-400">{item.description}</p>
+                </div>
+                <span
+                  className={`mt-0.5 shrink-0 rounded border px-1.5 py-0.5 font-mono text-[9px] uppercase tracking-wider ${badgeCls}`}
+                >
+                  {item.kind}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      )}
 
       {/* Row 2: Direct Target & Project Selection (always accessible in sidebar) */}
       {!inline && (
@@ -10285,6 +10661,22 @@ function AddRow({
                 className="shrink-0 rounded border border-zinc-800 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-400 transition-colors hover:border-zinc-700 hover:text-zinc-200 disabled:opacity-50"
               >
                 {refreshingProjects ? "…" : "⟳"}
+              </button>
+            )}
+
+            {isAgentComposer && (
+              <button
+                type="button"
+                onClick={handleToggleSlashButton}
+                title="Browse /commands, skills, and tools"
+                aria-label="Slash commands and skills"
+                className={`shrink-0 rounded border px-2 py-1 font-mono text-[10.5px] transition-colors ${
+                  isSlashMenuOpen
+                    ? "border-orange-500/60 bg-orange-950/50 text-orange-300"
+                    : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+                }`}
+              >
+                /
               </button>
             )}
 
@@ -11716,38 +12108,135 @@ function Onboarding({
 }
 
 function RefPanel({ onClose }: { onClose: () => void }) {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  const groups: Array<{ title: string; items: Array<{ label: string; keys: string[] }> }> = [
+    {
+      title: "Tasks & Capture",
+      items: [
+        { label: "New Focus task", keys: ["N"] },
+        { label: "New Buffer task", keys: ["B"] },
+        { label: "Save task", keys: ["↵"] },
+        { label: "Create & start agent", keys: ["⌘", "↵"] },
+      ],
+    },
+    {
+      title: "Agent & Skills",
+      items: [
+        { label: "Browse skills & commands", keys: ["/"] },
+        { label: "Insert skill / command", keys: ["Tab"] },
+        { label: "Send steer / start", keys: ["⌘", "↵"] },
+        { label: "Jump prev / next turn", keys: ["⌥", "↑↓"] },
+      ],
+    },
+    {
+      title: "Triage & Navigation",
+      items: [
+        { label: "Pick triage item 1–3", keys: ["1", "2", "3"] },
+        { label: "Toggle this guide", keys: ["?"] },
+        { label: "Close panel / composer", keys: ["Esc"] },
+      ],
+    },
+    {
+      title: "Focus Timer",
+      items: [
+        { label: "Pause / resume timer", keys: ["Space"] },
+        { label: "Complete timebox", keys: ["↵"] },
+        { label: "Exit timer", keys: ["Esc"] },
+      ],
+    },
+  ];
+
   return (
-    <aside className="fixed inset-y-0 right-0 z-30 w-72 overflow-y-auto border-l border-zinc-800 bg-zinc-950 p-4">
-      <div className="mb-4 flex items-center justify-between">
-        <h2 className="text-[15px] font-semibold">How it works</h2>
-        <button className={btn} onClick={onClose}>
-          ✕
-        </button>
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Keyboard shortcuts and Timebox guide"
+      onClick={onClose}
+    >
+      <div
+        className="max-h-[88vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-zinc-800 bg-zinc-950 p-6 shadow-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="mb-5 flex items-center justify-between border-b border-zinc-800/80 pb-3">
+          <div>
+            <h2 className="text-[16px] font-semibold text-zinc-100">Shortcuts &amp; Method</h2>
+            <p className="text-[12px] text-zinc-500">
+              Press <kbd className="font-mono text-zinc-300">?</kbd> anytime to toggle
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close shortcuts"
+            className="inline-flex min-h-11 min-w-11 items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900 px-3 text-[13px] text-zinc-300 transition-colors hover:border-zinc-700 hover:text-zinc-100"
+          >
+            Esc ✕
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          {groups.map((g) => (
+            <section
+              key={g.title}
+              className="rounded-xl border border-zinc-800/80 bg-zinc-900/40 p-3.5"
+            >
+              <h3 className="mb-2.5 font-mono text-[11px] font-semibold uppercase tracking-wider text-orange-400">
+                {g.title}
+              </h3>
+              <ul className="space-y-2">
+                {g.items.map((it) => (
+                  <li
+                    key={it.label}
+                    className="flex items-center justify-between gap-2 text-[12.5px]"
+                  >
+                    <span className="text-zinc-300">{it.label}</span>
+                    <span className="flex shrink-0 items-center gap-1">
+                      {it.keys.map((k) => (
+                        <kbd
+                          key={k}
+                          className="rounded border border-zinc-700/80 border-b-2 bg-zinc-900 px-1.5 py-0.5 font-mono text-[11px] font-medium text-zinc-200"
+                        >
+                          {k}
+                        </kbd>
+                      ))}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          ))}
+        </div>
+
+        <div className="mt-5 grid grid-cols-1 gap-4 border-t border-zinc-800/80 pt-5 sm:grid-cols-[1fr_1.2fr] sm:items-center">
+          <TheoryDiagram />
+          <ul className="space-y-2.5 text-[12.5px] leading-relaxed text-zinc-400">
+            <li>
+              <strong className="text-zinc-200">Hard stop.</strong> When the timer ends, you stop.
+              Overruns are data, not failure.
+            </li>
+            <li>
+              <strong className="text-zinc-200">One thing at a time.</strong> During a timebox,
+              nothing else exists.
+            </li>
+            <li>
+              <strong className="text-zinc-200">Review daily.</strong> Planned vs actual, every
+              evening. Calibration is the whole game.
+            </li>
+          </ul>
+        </div>
       </div>
-      <TheoryDiagram />
-      <ul className="mt-6 space-y-3 text-[13px] text-zinc-400">
-        <li>
-          <strong className="text-zinc-200">Hard stop.</strong> When the timer ends, you stop.
-          Overruns are data, not failure.
-        </li>
-        <li>
-          <strong className="text-zinc-200">One thing at a time.</strong> During a timebox, nothing
-          else exists.
-        </li>
-        <li>
-          <strong className="text-zinc-200">Review daily.</strong> Planned vs actual, every evening.
-          Calibration is the whole game.
-        </li>
-      </ul>
-      <h3 className="mt-6 mb-2 text-[13px] font-semibold text-zinc-300">Shortcuts</h3>
-      <ul className="space-y-1 font-mono text-[12px] text-zinc-400">
-        <li><kbd className="text-zinc-200">?</kbd> — this panel</li>
-        <li><kbd className="text-zinc-200">N</kbd> — add to Focus</li>
-        <li><kbd className="text-zinc-200">B</kbd> — quick add to Buffer</li>
-        <li><kbd className="text-zinc-200">⌘E</kbd> / <kbd className="text-zinc-200">F</kbd> — full-screen Zen mode on expanded task</li>
-        <li><kbd className="text-zinc-200">Space</kbd> — pause timer · <kbd className="text-zinc-200">Enter</kbd> — complete · <kbd className="text-zinc-200">Esc</kbd> — exit</li>
-      </ul>
-    </aside>
+    </div>
   );
 }
 
