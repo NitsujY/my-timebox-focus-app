@@ -6479,7 +6479,7 @@ function TaskRow({
     ? summary.lastAssistantText
         .replace(/```[\s\S]*?```/g, "")
         .replace(/<br\s*\/?>/gi, " ")
-        .replace(/[*`#|-]/g, " ")
+        .replace(/[*`#|]/g, " ")
         .replace(/\s+/g, " ")
         .trim()
     : "";
@@ -6813,10 +6813,17 @@ function TaskRow({
               )}
 
               {subline && (
-                <button
-                  type="button"
+                <span
+                  role="button"
+                  tabIndex={0}
                   onClick={onToggle}
-                  className={`mt-0.5 block w-full truncate text-left text-[12px] ${
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      onToggle();
+                    }
+                  }}
+                  className={`mt-0.5 block w-full cursor-pointer truncate text-left text-[12px] ${
                     isQueuedForAgent
                       ? "text-amber-400/90"
                       : triage === "needs_you"
@@ -6824,8 +6831,8 @@ function TaskRow({
                         : "text-zinc-500"
                   }`}
                 >
-                  {subline}
-                </button>
+                  <InlineMarkdown text={subline} />
+                </span>
               )}
             </div>
             <div className="flex shrink-0 items-center gap-2 pt-0.5">
@@ -11043,7 +11050,7 @@ function Review({
                           )}
                           {(meta.note || meta.prompt) && (
                             <span className="truncate text-zinc-500">
-                              · {(meta.note || meta.prompt).split("\n")[0]}
+                              · <InlineMarkdown text={(meta.note || meta.prompt).split("\n")[0]} />
                             </span>
                           )}
                         </div>
