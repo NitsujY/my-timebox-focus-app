@@ -74,7 +74,7 @@ import {
   type TriageResult,
   type TriageState,
 } from "./opencode";
-import { SimpleMarkdown } from "./markdown";
+import { InlineMarkdown, SimpleMarkdown } from "./markdown";
 
 const API = "https://api.todoist.com/api/v1";
 const PAGE = 50;
@@ -3532,7 +3532,7 @@ function TriageStage({
                       </span>
                       <div className="min-w-0 space-y-1.5">
                         <p className="text-[15px] font-medium leading-snug text-zinc-100">
-                          {t.content}
+                          <InlineMarkdown text={t.content} />
                         </p>
                         <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
                           {renderPriorityBadge(t.priority)}
@@ -4196,7 +4196,7 @@ function FocusView({
           </div>
 
           <p className="line-clamp-2 break-words text-[13.5px] font-medium leading-snug text-zinc-100">
-            {t.content}
+            <InlineMarkdown text={t.content} />
           </p>
 
           {liveSession?.form && (
@@ -5179,7 +5179,7 @@ function BacklogView({
           </div>
 
           <p className="line-clamp-2 break-words text-[13.5px] font-medium leading-snug text-zinc-100">
-            {t.content}
+            <InlineMarkdown text={t.content} />
           </p>
         </div>
       </li>
@@ -6142,7 +6142,7 @@ function SessionThread({
               )}
               {turn.text && (
                 <p className="whitespace-pre-wrap text-[13.5px] leading-relaxed text-zinc-100 font-normal">
-                  {turn.text}
+                  <InlineMarkdown text={turn.text} />
                 </p>
               )}
             </div>
@@ -6755,17 +6755,24 @@ function TaskRow({
             )}
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  className={`truncate text-left ${
+                <span
+                  role="button"
+                  tabIndex={0}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      onToggle();
+                    }
+                  }}
+                  className={`cursor-pointer truncate text-left ${
                     large
                       ? "text-[15px] font-medium text-zinc-100"
                       : "text-[14px] text-zinc-200"
                   }`}
                   onClick={onToggle}
                 >
-                  {t.content}
-                </button>
+                  <InlineMarkdown text={t.content} />
+                </span>
                 {targetBadge && (
                   <span className="shrink-0 font-mono text-[11px] text-zinc-500">
                     {targetBadge}
@@ -11014,7 +11021,7 @@ function Review({
                       <div className="flex items-center gap-2">
                         <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-400" />
                         <span className="truncate text-[14px] font-medium text-zinc-100" title={t.content}>
-                          {t.content}
+                          <InlineMarkdown text={t.content} />
                         </span>
                       </div>
                       {(meta.jira || meta.repo || meta.model || meta.note || meta.prompt) && (

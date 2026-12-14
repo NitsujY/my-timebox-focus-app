@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 
 /**
  * Clean, lightweight Markdown renderer for OpenCode assistant responses.
@@ -8,6 +8,11 @@ import type { ReactNode } from "react";
  * - Proper fenced code blocks, GFM tables, `<br>` line breaks, inline code,
  *   bullet/numbered lists, bold, italic, links, blockquotes, and headings
  */
+export function InlineMarkdown({ text }: { text: string }) {
+  if (!text) return null;
+  return <>{renderInline(text)}</>;
+}
+
 export function SimpleMarkdown({ text }: { text: string }) {
   if (!text.trim()) return null;
 
@@ -75,10 +80,58 @@ function parseTableCells(line: string): string[] {
   return s.split(/(?<!\\)\|/).map((c) => c.replace(/\\\|/g, "|").trim());
 }
 
+function BlockquoteBlock({ lines }: { lines: string[] }) {
+  const [copied, setCopied] = useState(false);
+
+  const handleCopy = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    const raw = lines.join("\n");
+    if (typeof navigator !== "undefined" && navigator.clipboard) {
+      void navigator.clipboard.writeText(raw).then(() => {
+        setCopied(true);
+        window.setTimeout(() => setCopied(false), 1500);
+      });
+    }
+  };
+
+  return (
+    <blockquote className="group relative border-l-2 border-zinc-700 pl-3 pr-7 pb-1 text-[13px] text-zinc-400">
+      <div className="space-y-1">
+        {lines.map((line, idx) =>
+          line.trim() ? (
+            <p key={idx}>{renderInline(line)}</p>
+          ) : (
+            <div key={idx} className="h-1.5" />
+          ),
+        )}
+      </div>
+      <button
+        type="button"
+        onClick={handleCopy}
+        title={copied ? "Copied" : "Copy quoted message"}
+        aria-label={copied ? "Copied" : "Copy quoted message"}
+        className="absolute bottom-0.5 right-0.5 inline-flex h-5 w-5 items-center justify-center rounded text-zinc-500 opacity-60 transition-opacity hover:bg-zinc-800/80 hover:text-zinc-200 group-hover:opacity-100"
+      >
+        {copied ? (
+          <svg className="h-3 w-3 text-emerald-400" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2">
+            <path strokeLinecap="round" strokeLinejoin="round" d="M3.5 8.5l3 3 6-6.5" />
+          </svg>
+        ) : (
+          <svg className="h-3 w-3" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5">
+            <rect x="5.5" y="5.5" width="7" height="8" rx="1.2" />
+            <path d="M10.5 5.5V3.7A1.2 1.2 0 009.3 2.5H3.7A1.2 1.2 0 002.5 3.7v6.6a1.2 1.2 0 001.2 1.2h1.8" />
+          </svg>
+        )}
+      </button>
+    </blockquote>
+  );
+}
+
 function ProseBlock({ text }: { text: string }) {
   const lines = text.split("\n");
   const elements: ReactNode[] = [];
   let listItems: string[] = [];
+  let quoteLines: string[] = [];
   let k = 0;
 
   const flushList = () => {
@@ -93,11 +146,18 @@ function ProseBlock({ text }: { text: string }) {
     listItems = [];
   };
 
+  const flushQuote = () => {
+    if (!quoteLines.length) return;
+    elements.push(<BlockquoteBlock key={k++} lines={quoteLines} />);
+    quoteLines = [];
+  };
+
   let i = 0;
   while (i < lines.length) {
     const line = lines[i].trim();
     if (!line) {
       flushList();
+      flushQuote();
       i++;
       continue;
     }
@@ -105,6 +165,7 @@ function ProseBlock({ text }: { text: string }) {
     // Horizontal rule
     if (/^(---|\*\*\*|___)\s*$/.test(line)) {
       flushList();
+      flushQuote();
       elements.push(<hr key={k++} className="border-zinc-800/80" />);
       i++;
       continue;
@@ -114,6 +175,7 @@ function ProseBlock({ text }: { text: string }) {
     const nextLine = i + 1 < lines.length ? lines[i + 1].trim() : "";
     if (line.includes("|") && isTableSeparatorLine(nextLine)) {
       flushList();
+      flushQuote();
       const headers = parseTableCells(line);
       const alignments = parseTableAlignments(nextLine);
       i += 2;
@@ -175,6 +237,7 @@ function ProseBlock({ text }: { text: string }) {
 
     const bulletMatch = line.match(/^[-*•]\s+(.*)$/) || line.match(/^\d+\.\s+(.*)$/);
     if (bulletMatch) {
+      flushQuote();
       listItems.push(bulletMatch[1]);
       i++;
       continue;
@@ -182,26 +245,21 @@ function ProseBlock({ text }: { text: string }) {
 
     flushList();
 
+    const quoteMatch = line.match(/^>\s?(.*)$/);
+    if (quoteMatch) {
+      quoteLines.push(quoteMatch[1]);
+      i++;
+      continue;
+    }
+
+    flushQuote();
+
     const headingMatch = line.match(/^#{1,4}\s+(.*)$/);
     if (headingMatch) {
       elements.push(
         <p key={k++} className="font-medium text-zinc-100">
           {renderInline(headingMatch[1])}
         </p>,
-      );
-      i++;
-      continue;
-    }
-
-    const quoteMatch = line.match(/^>\s?(.*)$/);
-    if (quoteMatch) {
-      elements.push(
-        <blockquote
-          key={k++}
-          className="border-l-2 border-zinc-700 pl-3 text-[13px] text-zinc-400"
-        >
-          {renderInline(quoteMatch[1])}
-        </blockquote>,
       );
       i++;
       continue;
@@ -216,6 +274,7 @@ function ProseBlock({ text }: { text: string }) {
   }
 
   flushList();
+  flushQuote();
   return <>{elements}</>;
 }
 
@@ -235,8 +294,8 @@ function renderInline(text: string): ReactNode[] {
 
 function renderInlineTokens(text: string, keyPrefix: string): ReactNode[] {
   const out: ReactNode[] = [];
-  // Match `code` or **bold** or [label](url)
-  const tokenRe = /(`[^`]+`|\*\*[^*]+\*\*|\[[^\]]+\]\([^)]+\))/g;
+  // Match `code` or **bold** or [label](url) or bare https:// URL
+  const tokenRe = /(`[^`]+`|\*\*[^*]+\*\*|\[[^\]]+\]\([^)]+\)|https?:\/\/[^\s<>]+)/g;
   let last = 0;
   let m: RegExpExecArray | null;
   let idx = 0;
@@ -270,6 +329,7 @@ function renderInlineTokens(text: string, keyPrefix: string): ReactNode[] {
             href={lm[2]}
             target="_blank"
             rel="noreferrer"
+            onClick={(e) => e.stopPropagation()}
             className="text-orange-400 underline underline-offset-2 hover:text-orange-300"
           >
             {lm[1]}
@@ -278,6 +338,29 @@ function renderInlineTokens(text: string, keyPrefix: string): ReactNode[] {
       } else {
         out.push(tok);
       }
+    } else if (tok.startsWith("http://") || tok.startsWith("https://")) {
+      let url = tok;
+      let trailing = "";
+      while (/[.,;:!?)]$/.test(url)) {
+        if (url.endsWith(")") && (url.match(/\(/g)?.length ?? 0) >= (url.match(/\)/g)?.length ?? 0)) {
+          break;
+        }
+        trailing = url.slice(-1) + trailing;
+        url = url.slice(0, -1);
+      }
+      out.push(
+        <a
+          key={`${keyPrefix}${idx++}`}
+          href={url}
+          target="_blank"
+          rel="noreferrer"
+          onClick={(e) => e.stopPropagation()}
+          className="text-orange-400 underline underline-offset-2 hover:text-orange-300"
+        >
+          {url}
+        </a>,
+      );
+      if (trailing) out.push(trailing);
     }
     last = m.index + tok.length;
   }
