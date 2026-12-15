@@ -1,6 +1,26 @@
 # Timebox Focus
 
-Countdown timeboxing on top of a section-driven Todoist project. Frontend-only SPA (React + TypeScript + Vite + Tailwind) — no backend, deploys as static files.
+A **Timebox & Task-Execution Cockpit** built on top of a section-driven Todoist project.
+Frontend-only SPA (React + TypeScript + Vite + Tailwind) — no backend, deploys as static files.
+
+## What This App Is (and Isn't)
+
+- **It IS:**
+  - A **daily timeboxing UI** (`Focus ≤ 3`, `Buffer`, `Backlog`, `Done`) synced with Todoist.
+  - A **countdown timer** with an optional **ESP32 Web Serial hardware companion** (`firmware/`).
+  - A **task-scoped OpenCode execution cockpit** — dispatch, steer, and monitor coding/work sessions per Todoist task across multiple OpenCode servers (`local`, `devbox`, `homelab`).
+- **It is NOT:**
+  - A persistent "forever chat" companion, general-purpose AI gateway, or long-term memory/persona engine (e.g., OpenClaw / Muse.ai).
+  - External assistants or planning brains should **write actionable tasks into Todoist**, and this app handles **focusing, timeboxing, and executing** them.
+
+## Architecture at a Glance
+
+- `src/App.tsx` — Main SPA UI: Todoist sync/optimistic queue, section workflow, countdown timer, task-linked OpenCode session drawer.
+- `src/opencode.ts` — Multi-server OpenCode client (`/session`, prompts, forms, permissions, diffs, Jira sync, task description metadata parser).
+- `src/auth.ts` — Todoist OAuth PKCE & API token management (`localStorage`).
+- `src/deviceSerial.ts` — Web Serial bridge for the ESP32 desk timer.
+- `vite.config.ts` — Dev proxy bridging `/opencode-api/*` (local `opencode service`) and `/opencode-homelab-api/*`.
+- `firmware/` — ESP32-S3 / ST7796 / FT6336 companion display firmware.
 
 ## Setup
 
