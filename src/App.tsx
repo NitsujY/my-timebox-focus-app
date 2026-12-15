@@ -621,6 +621,9 @@ export default function App() {
           password: patch.password ?? primary?.password ?? cur.password,
         };
         saveOpenCodeConfig(next);
+        if (patch.defaultServerId && patch.defaultServerId !== cur.defaultServerId) {
+          saveLastWorkableTarget({ server: next.defaultServerId });
+        }
         if (verifyDebounceRef.current) {
           window.clearTimeout(verifyDebounceRef.current);
         }
@@ -1886,7 +1889,7 @@ export default function App() {
       const srvModels = ocModelsByServer[serverId] ?? [];
       const discoveredNodeDefault = srvModels.find((m) => m.isDefault)?.key;
       const targetSrv = ocConfig.servers.find((s) => s.id === serverId);
-      const resolvedModel = targetSrv?.defaultModel || discoveredNodeDefault;
+      const resolvedModel = targetSrv?.defaultModel || ocConfig.defaultModel || discoveredNodeDefault;
       void addTask(title, targetRole === "backlog" ? roles.backlog : roles.focus, {
         jira: issue.key,
         repo: issue.suggestedRepo || undefined,
@@ -1909,7 +1912,7 @@ export default function App() {
       }
       showToast(`Tracked ${issue.key} in ${targetRole === "backlog" ? "Backlog" : "Focus"}`);
     },
-    [ocConfig.defaultServerId, ocConfig.servers, ocModelsByServer, addTask, roles.backlog, roles.focus, showToast],
+    [ocConfig.defaultServerId, ocConfig.defaultModel, ocConfig.servers, ocModelsByServer, addTask, roles.backlog, roles.focus, showToast],
   );
 
   const ignoreJiraIssue = useCallback((jiraKey: string) => {
@@ -2681,6 +2684,7 @@ export default function App() {
             onAddProject={addProjectToServer}
             onRefreshProjects={refreshProjectsForServer}
             defaultServerId={ocConfig.defaultServerId}
+            defaultModel={ocConfig.defaultModel}
             ocSessions={ocSessions}
             unlinkedJiraIssues={unlinkedJiraIssues}
             jiraLoading={jiraLoading}
@@ -2756,6 +2760,7 @@ export default function App() {
             onAddProject={addProjectToServer}
             onRefreshProjects={refreshProjectsForServer}
             defaultServerId={ocConfig.defaultServerId}
+            defaultModel={ocConfig.defaultModel}
             ocSessions={ocSessions}
             unlinkedOcSessions={unlinkedOcSessions}
             unlinkedJiraIssues={unlinkedJiraIssues}
@@ -3627,6 +3632,7 @@ function FocusView({
   onAddProject,
   onRefreshProjects,
   defaultServerId,
+  defaultModel,
   ocSessions,
   unlinkedOcSessions,
   unlinkedJiraIssues,
@@ -3685,6 +3691,7 @@ function FocusView({
   onAddProject?: (serverId: string, label: string, dir: string) => void;
   onRefreshProjects?: (serverId: string) => Promise<unknown>;
   defaultServerId: string;
+  defaultModel?: string;
   ocSessions: OpenCodeLiveSession[];
   unlinkedOcSessions: OpenCodeLiveSession[];
   unlinkedJiraIssues: UnlinkedJiraItem[];
@@ -4608,6 +4615,7 @@ function FocusView({
               onAddProject={onAddProject}
               onRefreshProjects={onRefreshProjects}
               defaultServerId={defaultServerId}
+              defaultModel={defaultModel}
               label={composeTarget === "buffer" ? "New Buffer Task" : "New Focus Task"}
               placeholder={
                 composeTarget === "buffer"
@@ -4668,6 +4676,7 @@ function FocusView({
                 onAddProject={onAddProject}
                 onRefreshProjects={onRefreshProjects}
                 defaultServerId={defaultServerId}
+                defaultModel={defaultModel}
                 ocSessions={ocSessions}
                 humanSec={humanSecBy[selectedTask.id] ?? 0}
                 agentSec={agentSecBy[selectedTask.id] ?? 0}
@@ -4779,6 +4788,7 @@ function BacklogView({
   onAddProject,
   onRefreshProjects,
   defaultServerId,
+  defaultModel,
   ocSessions,
   unlinkedJiraIssues,
   jiraLoading,
@@ -4825,6 +4835,7 @@ function BacklogView({
   onAddProject?: (serverId: string, label: string, dir: string) => void;
   onRefreshProjects?: (serverId: string) => Promise<unknown>;
   defaultServerId: string;
+  defaultModel?: string;
   ocSessions: OpenCodeLiveSession[];
   unlinkedJiraIssues: UnlinkedJiraItem[];
   jiraLoading: boolean;
@@ -5311,6 +5322,7 @@ function BacklogView({
               onAddProject={onAddProject}
               onRefreshProjects={onRefreshProjects}
               defaultServerId={defaultServerId}
+              defaultModel={defaultModel}
               placeholder="＋ Add to Backlog… (~server @repo or prompt)"
               hotkey="n"
               sections={sections}
@@ -5430,6 +5442,7 @@ function BacklogView({
                 onAddProject={onAddProject}
                 onRefreshProjects={onRefreshProjects}
                 defaultServerId={defaultServerId}
+                defaultModel={defaultModel}
                 ocSessions={ocSessions}
                 humanSec={humanSecBy[selectedTask.id] ?? 0}
                 agentSec={agentSecBy[selectedTask.id] ?? 0}
@@ -6281,6 +6294,7 @@ function TaskRow({
   onAddProject,
   onRefreshProjects,
   defaultServerId = "local",
+  defaultModel = "",
   ocSessions,
   humanSec,
   agentSec = 0,
@@ -6332,6 +6346,7 @@ function TaskRow({
   onAddProject?: (serverId: string, label: string, dir: string) => void;
   onRefreshProjects?: (serverId: string) => Promise<unknown>;
   defaultServerId?: string;
+  defaultModel?: string;
   ocSessions: OpenCodeLiveSession[];
   humanSec: number;
   agentSec?: number;
@@ -6716,6 +6731,7 @@ function TaskRow({
           onAddProject={onAddProject}
           onRefreshProjects={onRefreshProjects}
           defaultServerId={defaultServerId}
+          defaultModel={defaultModel}
           ocSessions={ocSessions}
           liveSession={liveSession}
           summary={summary}
@@ -7181,6 +7197,7 @@ function RowEditor({
   onAddProject,
   onRefreshProjects,
   defaultServerId = "local",
+  defaultModel = "",
   ocSessions,
   liveSession,
   summary,
@@ -7222,6 +7239,7 @@ function RowEditor({
   onAddProject?: (serverId: string, label: string, dir: string) => void;
   onRefreshProjects?: (serverId: string) => Promise<unknown>;
   defaultServerId?: string;
+  defaultModel?: string;
   ocSessions: OpenCodeLiveSession[];
   liveSession?: OpenCodeLiveSession;
   summary: SessionSummary | null;
@@ -7478,7 +7496,7 @@ function RowEditor({
   );
   const serverModels = ocModelsByServer[server] ?? [];
   const defaultModelObj = serverModels.find((m) => m.isDefault);
-  const effectiveDefaultModel = activeSrvObj?.defaultModel || defaultModelObj?.key || "";
+  const effectiveDefaultModel = activeSrvObj?.defaultModel || defaultModel || defaultModelObj?.key || "";
   const isTargetServerOnline = ocServerOnlineById[server] ?? ocConnected;
   const targetLabel = repo ? `${server}/${shortRepo(repo)}` : server;
 
@@ -9928,7 +9946,6 @@ function saveLastWorkableTarget(target: WorkableTarget) {
   save(LAST_WORKABLE_TARGET_KEY, {
     server: target.server,
     ...(target.repo ? { repo: target.repo } : {}),
-    ...(target.model ? { model: target.model } : {}),
   });
 }
 
@@ -9982,6 +9999,7 @@ function AddRow({
   onAddProject,
   onRefreshProjects,
   defaultServerId = "local",
+  defaultModel = "",
   sections,
   onAdd,
 }: {
@@ -10006,6 +10024,7 @@ function AddRow({
   onAddProject?: (serverId: string, label: string, dir: string) => void;
   onRefreshProjects?: (serverId: string) => Promise<unknown>;
   defaultServerId?: string;
+  defaultModel?: string;
   sections: SectionMap;
   onAdd: (raw: string, extra?: AddExtra) => void;
 }) {
@@ -10018,7 +10037,7 @@ function AddRow({
     : { server: defaultServerId, repo: "", model: "" };
   const [pickedRepo, setPickedRepo] = useState(initialTarget.repo || "");
   const [pickedServerId, setPickedServerId] = useState(initialTarget.server);
-  const [pickedModel, setPickedModel] = useState(initialTarget.model || "");
+  const [pickedModel, setPickedModel] = useState("");
   const [showCustomFolder, setShowCustomFolder] = useState(false);
   const [customFolderDir, setCustomFolderDir] = useState("");
   const [refreshingProjects, setRefreshingProjects] = useState(false);
@@ -10034,7 +10053,7 @@ function AddRow({
       const next = resolveLastWorkableTarget(ocServers, ocServerOnlineById, defaultServerId);
       setPickedServerId(next.server);
       setPickedRepo(next.repo || "");
-      setPickedModel(next.model || "");
+      setPickedModel("");
     } else {
       setPickedServerId(defaultServerId);
     }
@@ -10107,7 +10126,7 @@ function AddRow({
   );
   const serverModels = ocModelsByServer[effectiveServerId || defaultServerId] ?? [];
   const defaultModelObj = serverModels.find((m) => m.isDefault);
-  const effectiveDefaultModel = activeSrvObj?.defaultModel || defaultModelObj?.key || "";
+  const effectiveDefaultModel = activeSrvObj?.defaultModel || defaultModel || defaultModelObj?.key || "";
   const effectiveRepo =
     (!userTouchedTargetRef.current && parsed.repo) ||
     (pickedServerId === "none" ? "" : pickedRepo);
@@ -10316,10 +10335,8 @@ function AddRow({
       const next = resolveLastWorkableTarget(ocServers, ocServerOnlineById, defaultServerId);
       setPickedServerId(next.server);
       setPickedRepo(next.repo || "");
-      setPickedModel(next.model || "");
-    } else {
-      setPickedModel("");
     }
+    setPickedModel("");
     if (!alwaysOpen) {
       setShowDetails(false);
       setShowCustomFolder(false);
