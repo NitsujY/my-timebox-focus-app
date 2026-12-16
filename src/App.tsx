@@ -139,7 +139,7 @@ type Session = {
   timestamp: number;
   synced?: boolean; // comment posted/queued to Todoist
 };
-type Mutation = { path: string; method: string; body?: object };
+type Mutation = { path: string; method: string; body?: object; localId?: string };
 // completed-tasks API item (free tier: ~3 months back)
 type CompletedItem = { id: string; content: string; completed_at: string };
 
@@ -169,7 +169,7 @@ async function api(
   path: string,
   method = "GET",
   body?: object,
-  opts?: { noRefresh?: boolean },
+  opts?: { noRefresh?: boolean; requestId?: string },
 ) {
   const cleanPassed = token.trim();
   const call = (t: string) =>
@@ -177,6 +177,7 @@ async function api(
       method,
       headers: {
         Authorization: `Bearer ${t}`,
+        ...(opts?.requestId ? { "X-Request-Id": opts.requestId } : {}),
         ...(body ? { "Content-Type": "application/json" } : {}),
       },
       body: body ? JSON.stringify(body) : undefined,
@@ -202,14 +203,14 @@ async function api(
 let pendingWrites = 0;
 let lastWriteAt = 0; // grace window covers Todoist read-after-write lag
 
-async function mutate(token: string, m: Mutation) {
+async function mutate(token: string, m: Mutation, offlineBody?: object) {
   pendingWrites++;
   try {
-    return await api(token, m.path, m.method, m.body);
+    return await api(token, m.path, m.method, m.body, { requestId: m.localId });
   } catch (e) {
     if (e instanceof TypeError) {
       const q = load<Mutation[]>("tb_queue", []);
-      q.push(m);
+      q.push(offlineBody ? { ...m, body: offlineBody } : m);
       save("tb_queue", q);
       return null; // queued for replay
     } else throw e;
@@ -219,18 +220,27 @@ async function mutate(token: string, m: Mutation) {
   }
 }
 
-async function flushQueue(token: string) {
-  const q = load<Mutation[]>("tb_queue", []);
-  if (!q.length) return;
+let flushingQueue = false;
+async function flushQueue(token: string, onCreated: (id: string, task: Task) => void) {
+  if (flushingQueue) return;
+  const batch = load<Mutation[]>("tb_queue", []);
+  if (!batch.length) return;
+  flushingQueue = true;
   const failed: Mutation[] = [];
-  for (const m of q) {
-    try {
-      await api(token, m.path, m.method, m.body);
-    } catch {
-      failed.push(m);
+  try {
+    for (const m of batch) {
+      try {
+        const result = await api(token, m.path, m.method, m.body, { requestId: m.localId });
+        if (m.localId && result?.id) onCreated(m.localId, result);
+      } catch {
+        failed.push(m);
+      }
     }
+    const appended = load<Mutation[]>("tb_queue", []).slice(batch.length);
+    save("tb_queue", [...failed, ...appended]);
+  } finally {
+    flushingQueue = false;
   }
-  save("tb_queue", failed);
 }
 
 function fmt(sec: number) {
@@ -275,12 +285,10 @@ const pBar = (p: number) =>
 const shortRepo = (r?: string) => (r ? r.replace(/^vyond\//, "").replace(/^homelab\//, "") : "");
 
 function deriveTitleFromPrompt(prompt: string, maxLen = 60): string {
-  const firstLine =
-    prompt
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .find(Boolean) ?? "";
-  const cleaned = firstLine
+  // Prefer the user's own words over a pasted URL, timestamp or stack frame.
+  const lines = prompt.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const prose = lines.find((line) => !/^(?:https?:\/\/|```|at\s|\d{4}-\d\d-\d\d|(?:error|warn|info|debug)[:\s]|[{}[\]])/i.test(line));
+  const cleaned = (prose ?? lines[0] ?? "")
     .replace(/^#{1,6}\s+/, "")
     .replace(/^[-*•]\s+/, "")
     .replace(/\s+/g, " ")
@@ -841,7 +849,11 @@ export default function App() {
     const targetProjectId = projectId;
     if (!token || !targetProjectId) return;
     try {
-      await flushQueue(token);
+      await flushQueue(token, (id, created) => {
+        tmpIdMapRef.current.set(id, created.id);
+        setTasks((prev) => prev.map((task) => task.id === id ? created : task));
+        setExpandedId((current) => current === id ? created.id : current);
+      });
       if (projectIdRef.current !== targetProjectId) return;
       const [pr, sec, ts] = await Promise.all([
         api(token, "/projects").catch(() => null),
@@ -1158,19 +1170,7 @@ export default function App() {
   const addTask = async (
     raw: string,
     fallbackSection?: string,
-    extra?: {
-      repo?: string;
-      server?: string;
-      model?: string;
-      prompt?: string;
-      note?: string;
-      sessions?: string[];
-      jira?: string;
-      mode?: "save" | "drive" | "agent";
-      autoTitle?: boolean;
-      skipParse?: boolean;
-      targetRole?: Role;
-    },
+    extra?: AddExtra,
   ) => {
     const targetProjectId = projectId;
     let activeSections = sections;
@@ -1205,12 +1205,10 @@ export default function App() {
       }
     }
 
-    const p = extra?.skipParse
+    const p = extra?.captureFields
       ? {
           content: raw.trim(),
-          duration: undefined,
-          priority: undefined,
-          sectionName: undefined,
+          ...extra.captureFields,
           server: undefined,
           repo: undefined,
           prompt: undefined,
@@ -1256,7 +1254,8 @@ export default function App() {
             showToast('Created "Focus" section in this project');
           }
         } catch {
-          /* fall through — task will be created unsectioned if section creation fails */
+          showToast("Could not create Focus section");
+          return;
         }
       }
     }
@@ -1264,7 +1263,7 @@ export default function App() {
     const sectionId =
       (p.sectionName && activeSections[p.sectionName.toLowerCase()]) || resolvedFallback;
     const repo = extra?.repo || p.repo || "";
-    const jiraKey = (extra?.jira || extractJiraKey(p.content) || "").toUpperCase();
+    const jiraKey = (extra?.jira || extractJiraKey(extra?.prompt || p.content) || "").toUpperCase();
     const explicitServer = extra?.server || p.server;
     const hasAgentContext = Boolean(
       explicitServer ||
@@ -1288,20 +1287,23 @@ export default function App() {
     const note = extra?.note || overflowNote;
     const linkedSessions = extra?.sessions ? [...extra.sessions] : [];
 
-    const initialDescription = formatTaskDescription({
+    const run = extra?.mode === "agent";
+    const online = ocServerOnlineById[serverId] ?? ocConnected;
+    const taskMeta = {
       note,
       prompt,
       repo,
       server: serverId,
       model: model || undefined,
       sessions: linkedSessions,
-      queued: false,
+      queued: run && !online,
       jira: jiraKey || undefined,
-    });
+    };
+    const description = formatTaskDescription(taskMeta);
     const tmp: Task = {
-      id: `tmp-${Date.now()}`,
+      id: `tmp-${crypto.randomUUID?.() ?? Date.now()}`,
       content: p.content,
-      description: initialDescription || null,
+      description: description || null,
       priority: p.priority ?? 1,
       section_id: sectionId ?? null,
       duration: p.duration != null ? { amount: p.duration, unit: "minute" } : undefined,
@@ -1309,72 +1311,6 @@ export default function App() {
     };
     setTasks((ts) => [...ts, tmp]);
     if (extra?.mode === "drive") setDrivingTaskId(tmp.id);
-
-    // If launching OpenCode agent immediately on task creation (or queueing if target server is offline)
-    let queuedForAgent = false;
-    const isTargetOnline = serverId ? (ocServerOnlineById[serverId] ?? ocConnected) : false;
-    if (extra?.mode === "agent" && serverId) {
-      if (isTargetOnline) {
-        try {
-          const sessionTitle =
-            jiraKey && !p.content.toUpperCase().includes(jiraKey)
-              ? `[${jiraKey}] ${p.content}`
-              : p.content;
-          const initialPrompt =
-            jiraKey && !(prompt || p.content).toUpperCase().includes(jiraKey)
-              ? `[Jira: ${jiraKey}] ${prompt || p.content}`
-              : prompt || p.content;
-          const sid = await createAndPromptOpenCodeSession({
-            title: extra?.autoTitle ? undefined : sessionTitle,
-            directory: resolveRepoDir(repo, serverId, ocProjectsByServer[serverId] ?? []),
-            promptText: initialPrompt,
-            serverId,
-            modelKey: model || undefined,
-          });
-          saveLastWorkableTarget({
-            server: serverId,
-            repo: repo || undefined,
-            model: model || undefined,
-          });
-          linkedSessions.push(sid);
-          if (jiraKey) {
-            void syncSessionToJiraIssue({
-              jiraKey,
-              sessionID: sid,
-              sessionTitle,
-              serverId,
-              repo,
-            });
-          }
-          void syncOpenCode();
-          window.setTimeout(() => void syncOpenCode(), 900);
-          window.setTimeout(() => void syncOpenCode(), 2200);
-        } catch {
-          queuedForAgent = true;
-          showToast(`"${serverId}" unreachable — queued in Todoist`);
-        }
-      } else {
-        queuedForAgent = true;
-        showToast(`Queued in Todoist — will run when "${serverId}" connects`);
-      }
-    }
-
-    const description = formatTaskDescription({
-      note,
-      prompt,
-      repo,
-      server: serverId,
-      model: model || undefined,
-      sessions: linkedSessions,
-      queued: queuedForAgent,
-      jira: jiraKey || undefined,
-    });
-    if ((description || null) !== tmp.description) {
-      tmp.description = description || null;
-      setTasks((ts) =>
-        ts.map((x) => (x.id === tmp.id ? { ...x, description: description || null } : x)),
-      );
-    }
 
     const body = (withDur: boolean) => ({
       content: p.content,
@@ -1424,21 +1360,41 @@ export default function App() {
         }
       }
     };
+    const persist = (withDuration: boolean) => {
+      const fields = body(withDuration);
+      // A local-only create cannot launch until Todoist returns its permanent ID.
+      const offlineBody = run && online
+        ? { ...fields, description: formatTaskDescription({ ...taskMeta, queued: true }) }
+        : undefined;
+      return mutate(token, { path: "/tasks", method: "POST", body: fields, localId: tmp.id }, offlineBody);
+    };
+    let created: Task | null;
     try {
-      swap(await mutate(token, { path: "/tasks", method: "POST", body: body(!noDuration) }));
-    } catch (e) {
-      if (p.duration != null && !(e instanceof TypeError)) {
+      try {
+        created = await persist(!noDuration);
+      } catch (error) {
+        if (p.duration == null || noDuration) throw error;
         proFail();
-        try {
-          swap(await mutate(token, { path: "/tasks", method: "POST", body: body(false) }));
-          return;
-        } catch {
-          /* falls through to rollback */
-        }
+        created = await persist(false);
       }
+    } catch (error) {
       setTasks((ts) => ts.filter((t) => t.id !== tmp.id));
-      showToast("Add failed — rolled back");
+      showToast(`Could not save task: ${error instanceof Error ? error.message : "Todoist unavailable"}`);
+      return;
     }
+    swap(created);
+    const id = created?.id ?? tmp.id;
+    if (run) {
+      setExpandedId(id);
+      setView("focus");
+      if (!created && online) {
+        const queuedDescription = formatTaskDescription({ ...taskMeta, queued: true });
+        setTasks((prev) => prev.map((task) => task.id === id ? { ...task, description: queuedDescription } : task));
+      }
+      if (created && online) void launchSavedTask(created);
+      else showToast(created ? `Queued for ${serverId}` : "Saved locally · Run pending sync");
+    } else if (!created) showToast("Saved locally · Pending sync");
+    return id;
   };
 
   const changeDuration = async (t: Task, minutes: number) => {
@@ -1603,8 +1559,13 @@ export default function App() {
       noteOverride?: string,
       keepSection = false,
       files?: OpenCodeFileAttachment[],
+      manualRetry = false,
     ) => {
       const resolvedId = tmpIdMapRef.current.get(t.id) ?? t.id;
+      if (resolvedId.startsWith("tmp-")) {
+        showToast("Waiting for Todoist sync");
+        return;
+      }
       const currentTask =
         tasksRef.current.find((x) => x.id === resolvedId || x.id === t.id) ?? t;
       abortedDispatchRef.current.delete(currentTask.id);
@@ -1656,7 +1617,7 @@ export default function App() {
               ? `[Jira: ${jiraKey}] ${rawPromptText}`
               : rawPromptText;
           sid = await createAndPromptOpenCodeSession({
-            title: sessionTitle,
+            title: currentTask.content === deriveTitleFromPrompt(rawPromptText) ? undefined : sessionTitle,
             directory: resolveRepoDir(repoLabel, serverId, ocProjectsByServer[serverId] ?? []),
             promptText: initialPromptText,
             files,
@@ -1747,13 +1708,13 @@ export default function App() {
           server: serverId,
           model: modelKey || undefined,
           sessions: meta.sessions,
-          queued: true,
+          queued: !manualRetry,
           jira: jiraKey || undefined,
         });
-        if (nextDesc !== (currentTask.description ?? "")) {
+        if (manualRetry || nextDesc !== (currentTask.description ?? "")) {
           await updateTask(currentTask.id, { description: nextDesc }).catch(() => {});
         }
-        if (!meta.queued) {
+        if (!manualRetry && !meta.queued) {
           showToast(`"${serverId}" offline — queued in Todoist`);
         }
         throw new Error(`Server ${serverId} unreachable`);
@@ -1779,7 +1740,7 @@ export default function App() {
       window.setTimeout(() => void syncOpenCode(), 900);
       window.setTimeout(() => void syncOpenCode(), 2200);
       showToast(`Sent to ${serverId} (${sid.slice(0, 10)})`);
-      if (nextDesc !== (freshTask.description ?? "")) {
+      if (!latestSid || nextDesc !== (freshTask.description ?? "")) {
         await updateTask(freshTask.id, { description: nextDesc }).catch(() => {});
       }
     },
@@ -1793,10 +1754,10 @@ export default function App() {
       tasks.filter(
         (t) =>
           !t.id.startsWith("tmp-") &&
-          t.section_id === roles.focus &&
+          (t.section_id === roles.focus || (roles.buffer && t.section_id === roles.buffer)) &&
           Boolean(parseTaskDescription(t.description).queued),
       ),
-    [tasks, roles.focus],
+    [tasks, roles.focus, roles.buffer],
   );
 
   // Unlinked OpenCode sessions active in the last 24h (and not already linked to any task or ignored)
@@ -1926,6 +1887,20 @@ export default function App() {
   }, []);
 
   const launchingQueueRef = useRef<Set<string>>(new Set());
+  const [failedRuns, setFailedRuns] = useState<Set<string>>(new Set());
+  const launchSavedTask = async (task: Task) => {
+    if (launchingQueueRef.current.has(task.id)) return;
+    launchingQueueRef.current.add(task.id);
+    setFailedRuns((prev) => new Set([...prev].filter((id) => id !== task.id)));
+    try {
+      await handToAgent(task, undefined, undefined, undefined, undefined, undefined, true, undefined, true);
+    } catch {
+      setFailedRuns((prev) => new Set(prev).add(task.id));
+      showToast("Task saved · Run failed");
+    } finally {
+      launchingQueueRef.current.delete(task.id);
+    }
+  };
   const queueFailCooldownRef = useRef<Map<string, number>>(new Map());
   const queueRetryTimerRef = useRef<number | null>(null);
   const autoPilotFailedRef = useRef<Set<string>>(new Set());
@@ -2052,7 +2027,7 @@ export default function App() {
       undefined,
       undefined,
       undefined,
-      isBacklog,
+      true,
     )
       .catch(() => {
         autoPilotFailedRef.current.add(target.id);
@@ -2720,14 +2695,9 @@ export default function App() {
             }
             onMoveProject={otherProjects.length ? moveToProject : undefined}
             projects={otherProjects}
-            onAdd={(raw, extra) => {
-              if (extra?.mode === "agent" || extra?.targetRole === "focus") {
-                void addTask(raw, roles.focus, { ...extra, targetRole: "focus" });
-                setView("focus");
-              } else {
-                void addTask(raw, roles.backlog, { ...extra, mode: "save", targetRole: "backlog" });
-              }
-            }}
+            onAdd={(raw, extra) => extra?.mode === "agent" || extra?.targetRole === "focus"
+              ? addTask(raw, roles.focus, { ...extra, targetRole: "focus" })
+              : addTask(raw, roles.backlog, { ...extra, targetRole: "backlog" })}
             onComplete={completeWithLog}
             onUpdate={updateTask}
             onDuration={changeDuration}
@@ -2799,12 +2769,14 @@ export default function App() {
             onDemote={roles.backlog ? demoteToBacklog : undefined}
             onMoveProject={otherProjects.length ? moveToProject : undefined}
             projects={otherProjects}
+            failedRuns={failedRuns}
+            onRetryRun={launchSavedTask}
             onAdd={addTask}
             onUpdate={updateTask}
             onDuration={changeDuration}
             onDelete={deleteTask}
             onComplete={completeWithLog}
-            onStart={(t, minutes) => setActive({ task: t, minutes })}
+            onStart={(t, minutes) => { setExpandedId(t.id); setActive({ task: t, minutes }); }}
             onGoBacklog={() => setView("backlog")}
           />
         )}
@@ -3237,8 +3209,7 @@ type AddExtra = {
   sessions?: string[];
   jira?: string;
   mode?: "save" | "drive" | "agent";
-  autoTitle?: boolean;
-  skipParse?: boolean;
+  captureFields?: Pick<ReturnType<typeof parseAdd>, "duration" | "priority" | "sectionName">;
   targetRole?: Role;
 };
 
@@ -3606,6 +3577,29 @@ function TriageStage({
   );
 }
 
+function AgentQueues({ waiting, running, review, renderTask }: {
+  waiting: Task[];
+  running: Task[];
+  review: Task[];
+  renderTask: (task: Task) => ReactNode;
+}) {
+  const lanes = [
+    { title: "Needs your answer", icon: "?", color: "text-orange-300", tasks: waiting },
+    { title: "Agent running", icon: "▶", color: "text-sky-300", tasks: running },
+    { title: "Ready for review", icon: "▤", color: "text-emerald-300", tasks: review },
+  ];
+  return lanes.filter((lane) => lane.tasks.length > 0).map((lane) => (
+    <section key={lane.title} className="queue-lane">
+      <h2 className={`queue-heading ${lane.color}`}>
+        <span aria-hidden="true" className="w-4 text-center">{lane.icon}</span>
+        {lane.title}
+        <span className="ml-auto font-mono tabular-nums">{lane.tasks.length}</span>
+      </h2>
+      <ul>{lane.tasks.map(renderTask)}</ul>
+    </section>
+  ));
+}
+
 function FocusView({
   focusTasks,
   bufferTasks,
@@ -3658,6 +3652,8 @@ function FocusView({
   onDemote,
   onMoveProject,
   projects,
+  failedRuns,
+  onRetryRun,
   onAdd,
   onUpdate,
   onDuration,
@@ -3732,7 +3728,9 @@ function FocusView({
   onDemote?: (t: Task) => void;
   onMoveProject?: (t: Task, projectId: string) => void;
   projects?: Project[];
-  onAdd: (raw: string, fallbackSection?: string, extra?: AddExtra) => void;
+  failedRuns: Set<string>;
+  onRetryRun: (task: Task) => void;
+  onAdd: (raw: string, fallbackSection?: string, extra?: AddExtra) => Promise<string | undefined>;
   onUpdate: (id: string, fields: { content?: string; description?: string }) => Promise<void>;
   onDuration: (t: Task, minutes: number) => void;
   onDelete: (t: Task) => void;
@@ -3770,7 +3768,11 @@ function FocusView({
   const [composeTarget, setComposeTarget] = useState<"focus" | "buffer" | null>(null);
 
   useEffect(() => {
-    if (expandedId) setSelectedId(expandedId);
+    if (expandedId) {
+      setSelectedId(expandedId);
+      setTriageOpen(false);
+      setMobileShowStage(true);
+    }
   }, [expandedId]);
 
   useEffect(() => {
@@ -3789,14 +3791,10 @@ function FocusView({
       const k = e.key.toLowerCase();
       if (k === "n") {
         e.preventDefault();
-        setTriageOpen(false);
         setComposeTarget("focus");
-        setMobileShowStage(true);
       } else if (k === "b" && bufferId) {
         e.preventDefault();
-        setTriageOpen(false);
         setComposeTarget("buffer");
-        setMobileShowStage(true);
       }
     };
     window.addEventListener("keydown", onKey);
@@ -3858,7 +3856,9 @@ function FocusView({
   };
 
   const handlePickAgent = (t: Task, serverId?: string) => {
-    if (focusId) onMove(t);
+    setTriageOpen(false);
+    setSelectedId(t.id);
+    setMobileShowStage(true);
     onHandToAgent(t, undefined, serverId);
     setTriageData((prev) =>
       prev
@@ -3970,21 +3970,17 @@ function FocusView({
   );
 
   const orderedBoardTasks = useMemo(
-    () => [...laneNeedsYou, ...laneParked, ...laneWorking, ...laneQueuedFocus, ...laneQueuedBuffer],
+    () => [...laneNeedsYou, ...laneWorking, ...laneParked, ...laneQueuedFocus, ...laneQueuedBuffer],
     [laneNeedsYou, laneParked, laneWorking, laneQueuedFocus, laneQueuedBuffer],
   );
 
   const selectedTask =
     orderedBoardTasks.find((t) => t.id === selectedId) ??
-    laneNeedsYou[0] ??
-    laneParked[0] ??
-    laneWorking[0] ??
-    laneQueuedFocus[0] ??
-    laneQueuedBuffer[0] ??
+    orderedBoardTasks[0] ??
     null;
 
   useEffect(() => {
-    if (selectedTask && selectedTask.id !== selectedId) setSelectedId(selectedTask.id);
+    if (selectedTask && !selectedId) setSelectedId(selectedTask.id);
   }, [selectedTask?.id, selectedId]);
 
   const selectTask = (id: string, openMobile = false) => {
@@ -4000,9 +3996,32 @@ function FocusView({
       setSelectedId(nextWaiting.id);
       if (expandedId !== nextWaiting.id) onToggle(nextWaiting.id);
     } else {
-      setSelectedId(actedId);
+      setSelectedId(null);
     }
   };
+
+  const queueListRef = useRef<HTMLElement>(null);
+  const previousRows = useRef(new Map<string, { top: number; lane: string; visible: boolean }>());
+  useLayoutEffect(() => {
+    const list = queueListRef.current;
+    if (!list) return;
+    const bounds = list.getBoundingClientRect();
+    const next = new Map<string, { top: number; lane: string; visible: boolean }>();
+    const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    for (const row of list.querySelectorAll<HTMLElement>("[data-task-id]")) {
+      const id = row.dataset.taskId!;
+      const lane = row.dataset.lane!;
+      const rect = row.getBoundingClientRect();
+      const top = rect.top - bounds.top + list.scrollTop;
+      const visible = rect.height > 0 && rect.top >= Math.max(0, bounds.top) && rect.bottom <= Math.min(innerHeight, bounds.bottom);
+      const prior = previousRows.current.get(id);
+      if (!reduceMotion && prior?.visible && visible && prior.lane !== lane && Math.abs(prior.top - top) > 1) {
+        row.animate([{ transform: `translateY(${prior.top - top}px)` }, { transform: "none" }], { duration: 200, easing: "ease-out" });
+      }
+      next.set(id, { top, lane, visible });
+    }
+    previousRows.current = next;
+  }, [laneNeedsYou, laneWorking, laneParked, laneQueuedFocus, laneQueuedBuffer]);
 
   const renderSidebarCard = (t: Task, isBuffer = false) => {
     const { triage, liveSession, meta } = resolveTaskTriage(t, ocSessions);
@@ -4034,27 +4053,28 @@ function FocusView({
       : liveSession?.permission
         ? "Permission"
         : triage === "needs_you"
-          ? "Parked · Ready for review"
+          ? "Ready for review"
           : triage === "working"
-            ? `Processing${aSec > 0 ? ` · ${fmt(aSec)}` : ""}`
+            ? `Running${aSec > 0 ? ` · ${fmt(aSec)}` : ""}`
             : isQueuedForAgent
               ? `Queued for ${assignedServerId}`
               : isBuffer
                 ? "Buffer"
-                : `${spent > 0 ? `${spent}m/` : ""}${planned}m`;
+                : `Focus · ${spent > 0 ? `${spent}m/` : ""}${planned}m`;
 
     return (
-      <li key={t.id}>
+      <li key={t.id} data-task-id={t.id} data-lane={liveSession?.form || liveSession?.permission ? "answer" : triage}>
         <div
           onClick={() => selectTask(t.id, true)}
-          className={`group flex cursor-pointer flex-col gap-1 rounded-lg border px-2.5 py-2 transition-colors duration-150 ${
-            active
-              ? "border-orange-500 bg-zinc-900/95 shadow-sm"
-              : triage === "needs_you"
-                ? "border-zinc-800/90 bg-zinc-900/55 hover:border-zinc-700 hover:bg-zinc-900/80"
-                : "border-zinc-800/75 bg-zinc-900/30 hover:border-zinc-700 hover:bg-zinc-900/65"
+          className={`group relative flex cursor-pointer flex-col gap-1 rounded-r border-l-2 px-3 py-2.5 ${
+            active ? "border-zinc-100 bg-zinc-800/80" : "border-transparent hover:bg-zinc-900"
           }`}
         >
+          <div className="relative text-[14px] font-medium leading-snug text-zinc-100">
+            <button type="button" aria-label={`View ${t.content}`} aria-current={active ? "true" : undefined}
+              className="absolute inset-0" />
+            <span className="pointer-events-none relative line-clamp-2 break-words [&_a]:pointer-events-auto"><InlineMarkdown text={t.content} /></span>
+          </div>
           <div className="flex items-center justify-between gap-1.5 font-mono text-[10.5px]">
             <div className="flex min-w-0 items-center gap-1.5">
               <button
@@ -4077,7 +4097,7 @@ function FocusView({
                       ? "font-medium text-orange-400"
                       : "font-medium text-emerald-400"
                     : triage === "working"
-                      ? "text-zinc-200"
+                      ? "text-sky-300"
                       : isQueuedForAgent
                         ? "text-amber-400"
                         : "text-zinc-500"
@@ -4137,7 +4157,7 @@ function FocusView({
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation();
-                      selectTask(t.id, false);
+                      selectTask(t.id, true);
                       const targetServer = isAssignedOnline
                         ? assignedServerId
                         : (defaultServerId || "local");
@@ -4186,7 +4206,7 @@ function FocusView({
                   type="button"
                   onClick={(e) => {
                     e.stopPropagation();
-                    selectTask(t.id, false);
+                    selectTask(t.id, true);
                     onHandToAgent(t, undefined, assignedServerId);
                   }}
                   title={
@@ -4201,10 +4221,6 @@ function FocusView({
               )}
             </div>
           </div>
-
-          <p className="line-clamp-2 break-words text-[13.5px] font-medium leading-snug text-zinc-100">
-            <InlineMarkdown text={t.content} />
-          </p>
 
           {liveSession?.form && (
             <p className="truncate text-[11.5px] text-orange-300/90">
@@ -4235,6 +4251,7 @@ function FocusView({
       >
         {/* LEFT TRIAGE SIDEBAR */}
         <aside
+          ref={queueListRef}
           aria-label="Focus task queues"
           style={{ "--sidebar-w": `${sidebarWidth}px` } as React.CSSProperties}
           className={`w-full shrink-0 space-y-3 md:w-[var(--sidebar-w)] md:h-full min-h-0 md:overflow-y-auto md:overflow-x-hidden md:pr-1 sidebar-scroll ${
@@ -4307,73 +4324,16 @@ function FocusView({
             </div>
           )}
 
-          {/* GROUP 1: WAITING FOR YOUR ANSWER (only rendered when non-empty) */}
-          {laneNeedsYou.length > 0 && (
-            <section className="space-y-1.5">
-              <div className="flex items-center justify-between px-1">
-                <div className="flex items-center gap-1.5">
-                  <span className="h-2 w-2 rounded-full bg-orange-500" />
-                  <h2 className="text-[11px] font-semibold uppercase tracking-wider text-orange-400">
-                    Waiting for Your Answer
-                  </h2>
-                </div>
-                <span className="font-mono text-[11px] tabular-nums text-orange-400">
-                  {laneNeedsYou.length}
-                </span>
-              </div>
-              <ul className="space-y-1">
-                {laneNeedsYou.map((t) => renderSidebarCard(t, t.section_id === bufferId))}
-              </ul>
-            </section>
-          )}
-
-          {/* GROUP 1B: PARKED (AGENT FINISHED · READY FOR REVIEW) */}
-          {laneParked.length > 0 && (
-            <section className="space-y-1.5">
-              <div className="flex items-center justify-between px-1">
-                <div className="flex items-center gap-1.5">
-                  <span className="h-2 w-2 rounded-full bg-emerald-400" />
-                  <h2 className="text-[11px] font-semibold uppercase tracking-wider text-emerald-400">
-                    Parked (Ready for Review)
-                  </h2>
-                </div>
-                <span className="font-mono text-[11px] tabular-nums text-emerald-400">
-                  {laneParked.length}
-                </span>
-              </div>
-              <ul className="space-y-1">
-                {laneParked.map((t) => renderSidebarCard(t, t.section_id === bufferId))}
-              </ul>
-            </section>
-          )}
-
-          {/* GROUP 2: AGENT PROCESSING (only rendered when non-empty) */}
-          {laneWorking.length > 0 && (
-            <section className="space-y-1.5">
-              <div className="flex items-center justify-between px-1">
-                <div className="flex items-center gap-1.5">
-                  <span className="h-2 w-2 rounded-full bg-zinc-200 animate-pulse" />
-                  <h2 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-300">
-                    Agent Processing
-                  </h2>
-                </div>
-                <span className="font-mono text-[11px] tabular-nums text-zinc-400">
-                  {laneWorking.length}
-                </span>
-              </div>
-              <ul className="space-y-1">
-                {laneWorking.map((t) => renderSidebarCard(t, t.section_id === bufferId))}
-              </ul>
-            </section>
-          )}
+          <AgentQueues waiting={laneNeedsYou} running={laneWorking} review={laneParked}
+            renderTask={(task) => renderSidebarCard(task, task.section_id === bufferId)} />
 
           {/* GROUP 3: READY IN FOCUS & BUFFER */}
-          <section className="space-y-1.5">
+          <section className="queue-lane">
             <div className="flex items-center justify-between px-1">
               <div className="flex items-center gap-1.5">
-                <span className="h-2 w-2 rounded-full bg-zinc-600" />
-                <h2 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-                  Focus
+                <span aria-hidden="true" className="w-4 text-center text-zinc-400">○</span>
+                <h2 className="text-sm font-semibold text-zinc-300">
+                  Focus queue
                 </h2>
                 <span
                   title={
@@ -4392,6 +4352,8 @@ function FocusView({
                 </span>
               </div>
               <div className="flex items-center gap-1">
+                <button type="button" aria-label="Add to Focus" title="Add to Focus (N)" onClick={() => setComposeTarget("focus")}
+                  className="size-9 rounded text-lg text-zinc-200 hover:bg-zinc-800">+</button>
                 {backlogTasks.length > 0 && (
                   <button
                     type="button"
@@ -4446,35 +4408,11 @@ function FocusView({
               </ul>
             )}
 
-            <button
-              type="button"
-              onClick={() => {
-                setTriageOpen(false);
-                setComposeTarget("focus");
-                setMobileShowStage(true);
-              }}
-              className={`flex min-h-11 w-full items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left text-[13px] transition-all duration-150 active:scale-[0.99] ${
-                composeTarget === "focus"
-                  ? "border-orange-500/60 bg-orange-950/20 text-zinc-100"
-                  : "border-zinc-800/80 bg-zinc-900/30 text-zinc-400 hover:border-zinc-700 hover:bg-zinc-900/80 hover:text-zinc-100"
-              }`}
-            >
-              <span className="flex items-center gap-2 font-medium">
-                <span className="text-orange-500">+</span>
-                <span>Add to Focus</span>
-              </span>
-              <kbd className="rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 font-mono text-[10px] uppercase text-zinc-500">
-                n
-              </kbd>
-            </button>
-
             {bufferId && (
               <button
                 type="button"
                 onClick={() => {
-                  setTriageOpen(false);
                   setComposeTarget("buffer");
-                  setMobileShowStage(true);
                 }}
                 className={`flex min-h-11 w-full items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left text-[13px] transition-all duration-150 active:scale-[0.99] ${
                   composeTarget === "buffer"
@@ -4577,19 +4515,44 @@ function FocusView({
           </div>
         )}
 
+        {composeTarget && (
+          <TaskComposer
+            key={composeTarget}
+            draftKey={composeTarget === "buffer" ? "tb_draft_buffer" : "tb_draft_focus"}
+            defaultToLastWorkableTarget
+            ocConnected={ocConnected}
+            ocServers={ocServers}
+            ocServerOnlineById={ocServerOnlineById}
+            ocModelsByServer={ocModelsByServer}
+            favoriteModels={favoriteModels}
+            favoriteProjects={favoriteProjects}
+            ocProjectsByServer={ocProjectsByServer}
+            onAddProject={onAddProject}
+            onRefreshProjects={onRefreshProjects}
+            defaultServerId={defaultServerId}
+            defaultModel={defaultModel}
+            sections={sections}
+            onCancel={() => setComposeTarget(null)}
+            onAdd={(raw, extra) =>
+              composeTarget === "buffer" && bufferId
+                ? onAdd(raw, bufferId, extra)
+                : onAdd(raw, focusId, { ...extra, targetRole: "focus" })
+            }
+          />
+        )}
+
         {/* RIGHT MAIN STAGE WORKSPACE */}
         <div
           className={`min-w-0 flex-1 min-h-0 flex flex-col md:h-full ${
-            mobileShowStage && (selectedTask || triageOpen || composeTarget) ? "block" : "hidden md:flex"
+            mobileShowStage && (selectedTask || triageOpen) ? "block" : "hidden md:flex"
           }`}
         >
-          {mobileShowStage && (selectedTask || triageOpen || composeTarget) && (
+          {mobileShowStage && (selectedTask || triageOpen) && (
             <button
               type="button"
               onClick={() => {
                 setMobileShowStage(false);
                 setTriageOpen(false);
-                setComposeTarget(null);
               }}
               className="mb-2 inline-flex min-h-11 items-center gap-1.5 text-[12px] font-medium text-orange-400 md:hidden"
             >
@@ -4598,46 +4561,7 @@ function FocusView({
             </button>
           )}
 
-          {composeTarget ? (
-            <AddRow
-              key={composeTarget}
-              alwaysOpen
-              stageMode
-              draftKey={composeTarget === "buffer" ? "tb_draft_buffer" : "tb_draft_focus"}
-              defaultToLastWorkableTarget
-              ocConnected={ocConnected}
-              ocServers={ocServers}
-              ocServerOnlineById={ocServerOnlineById}
-              ocModelsByServer={ocModelsByServer}
-              favoriteModels={favoriteModels}
-              favoriteProjects={favoriteProjects}
-              ocProjectsByServer={ocProjectsByServer}
-              onAddProject={onAddProject}
-              onRefreshProjects={onRefreshProjects}
-              defaultServerId={defaultServerId}
-              defaultModel={defaultModel}
-              label={composeTarget === "buffer" ? "New Buffer Task" : "New Focus Task"}
-              placeholder={
-                composeTarget === "buffer"
-                  ? "Describe the buffer task or agent prompt… (@project, 25m, p1)"
-                  : "Describe what needs your focus or write a prompt for OpenCode… (@project, 25m, p1)"
-              }
-              sections={sections}
-              onCancel={() => {
-                setComposeTarget(null);
-                setMobileShowStage(false);
-              }}
-              onCreated={() => {
-                setComposeTarget(null);
-                setMobileShowStage(false);
-              }}
-              onAdd={(raw, extra) =>
-                composeTarget === "buffer" && bufferId
-                  ? onAdd(raw, bufferId, extra)
-                  : onAdd(raw, focusId, { ...extra, targetRole: "focus" })
-              }
-            />
-          ) : triageOpen && backlogTasks.length > 0 ? (
+          {triageOpen && backlogTasks.length > 0 ? (
             <TriageStage
               suggestions={triageData?.suggestions ?? []}
               loading={triageLoading}
@@ -4654,6 +4578,12 @@ function FocusView({
             />
           ) : selectedTask ? (
             <div className="flex-1 min-h-0 flex flex-col md:h-full">
+              {failedRuns.has(selectedTask.id) && (
+                <div role="status" className="mb-2 flex items-center justify-between rounded border border-amber-800 px-3 py-2 text-sm">
+                  Run failed
+                  <button className="underline" onClick={() => onRetryRun(selectedTask)}>Retry</button>
+                </div>
+              )}
               <TaskRow
                 key={selectedTask.id}
                 t={selectedTask}
@@ -4733,7 +4663,6 @@ function FocusView({
                   type="button"
                   onClick={() => {
                     setComposeTarget("focus");
-                    setMobileShowStage(true);
                   }}
                   className="min-h-11 rounded-md border border-zinc-700 bg-zinc-900 px-3.5 py-2 text-[13px] font-medium text-zinc-100 hover:border-zinc-600 hover:bg-zinc-800"
                 >
@@ -4870,7 +4799,7 @@ function BacklogView({
   onMove?: (t: Task) => void;
   onMoveProject?: (t: Task, projectId: string) => void;
   projects?: Project[];
-  onAdd: (raw: string, extra?: AddExtra) => void;
+  onAdd: (raw: string, extra?: AddExtra) => Promise<string | undefined>;
   onComplete: (t: Task) => void;
   onUpdate: (id: string, fields: { content?: string; description?: string }) => Promise<void>;
   onDuration: (t: Task, minutes: number) => void;
@@ -4891,6 +4820,16 @@ function BacklogView({
     });
   }, []);
   const [isResizing, setIsResizing] = useState(false);
+  const [composing, setComposing] = useState(false);
+  useEffect(() => {
+    const keydown = (event: KeyboardEvent) => {
+      if (event.key.toLowerCase() !== "n" || event.ctrlKey || event.metaKey || event.altKey ||
+          (event.target instanceof Element && event.target.closest("input, textarea, select, dialog, [contenteditable=true]"))) return;
+      event.preventDefault(); setComposing(true);
+    };
+    window.addEventListener("keydown", keydown);
+    return () => window.removeEventListener("keydown", keydown);
+  }, []);
   const [selectedId, setSelectedId] = useState<string | null>(expandedId);
   const [mobileShowStage, setMobileShowStage] = useState(false);
   const [showAll, setShowAll] = useState(false);
@@ -4956,6 +4895,10 @@ function BacklogView({
 
   const selectedTask =
     backlogTasks.find((t) => t.id === selectedId) ?? backlogTasks[0] ?? null;
+
+  useEffect(() => {
+    if (selectedTask && selectedTask.id !== selectedId) setSelectedId(selectedTask.id);
+  }, [selectedTask?.id, selectedId]);
 
   const selectTask = (id: string, openMobile = false) => {
     setTriageOpen(false);
@@ -5034,10 +4977,8 @@ function BacklogView({
       <li key={t.id}>
         <div
           onClick={() => selectTask(t.id, true)}
-          className={`group flex cursor-pointer flex-col gap-1 rounded-lg border px-2.5 py-2 transition-colors duration-150 ${
-            active
-              ? "border-orange-500 bg-zinc-900/95 shadow-sm"
-              : "border-zinc-800/75 bg-zinc-900/30 hover:border-zinc-700 hover:bg-zinc-900/65"
+          className={`group flex cursor-pointer flex-col gap-1 rounded-r border-l-2 px-3 py-2.5 ${
+            active ? "border-zinc-100 bg-zinc-800/80" : "border-transparent hover:bg-zinc-900"
           }`}
         >
           <div className="flex items-center justify-between gap-1.5 font-mono text-[10.5px]">
@@ -5083,9 +5024,9 @@ function BacklogView({
                   : liveSession?.permission
                     ? "Permission"
                     : triage === "needs_you"
-                      ? "Parked · Ready for review"
+                      ? "Ready for review"
                       : triage === "working"
-                        ? "Processing"
+                        ? "Running"
                         : isQueuedForAgent
                           ? `Queued for ${assignedServerId}`
                           : `${spent > 0 ? `${spent}m/` : ""}${planned}m`}
@@ -5216,62 +5157,8 @@ function BacklogView({
                 : "block"
           }`}
         >
-          {backlogNeedsYou.length > 0 && (
-            <section className="space-y-1.5">
-              <div className="flex items-center justify-between px-1">
-                <div className="flex items-center gap-1.5">
-                  <span className="h-2 w-2 rounded-full bg-orange-500" />
-                  <h2 className="text-[11px] font-semibold uppercase tracking-wider text-orange-400">
-                    Waiting for Your Answer
-                  </h2>
-                </div>
-                <span className="font-mono text-[11px] tabular-nums text-orange-400">
-                  {backlogNeedsYou.length}
-                </span>
-              </div>
-              <ul className="space-y-1">
-                {backlogNeedsYou.map((t) => renderBacklogCard(t))}
-              </ul>
-            </section>
-          )}
-
-          {backlogParked.length > 0 && (
-            <section className="space-y-1.5">
-              <div className="flex items-center justify-between px-1">
-                <div className="flex items-center gap-1.5">
-                  <span className="h-2 w-2 rounded-full bg-emerald-400" />
-                  <h2 className="text-[11px] font-semibold uppercase tracking-wider text-emerald-400">
-                    Parked (Ready for Review)
-                  </h2>
-                </div>
-                <span className="font-mono text-[11px] tabular-nums text-emerald-400">
-                  {backlogParked.length}
-                </span>
-              </div>
-              <ul className="space-y-1">
-                {backlogParked.map((t) => renderBacklogCard(t))}
-              </ul>
-            </section>
-          )}
-
-          {backlogWorking.length > 0 && (
-            <section className="space-y-1.5">
-              <div className="flex items-center justify-between px-1">
-                <div className="flex items-center gap-1.5">
-                  <span className="h-2 w-2 rounded-full bg-zinc-200 animate-pulse" />
-                  <h2 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-300">
-                    Agent Processing
-                  </h2>
-                </div>
-                <span className="font-mono text-[11px] tabular-nums text-zinc-400">
-                  {backlogWorking.length}
-                </span>
-              </div>
-              <ul className="space-y-1">
-                {backlogWorking.map((t) => renderBacklogCard(t))}
-              </ul>
-            </section>
-          )}
+          <AgentQueues waiting={backlogNeedsYou} running={backlogWorking} review={backlogParked}
+            renderTask={renderBacklogCard} />
 
           <section className="space-y-2">
             <div className="flex items-center justify-between px-1">
@@ -5310,8 +5197,10 @@ function BacklogView({
               </div>
             </div>
 
-            <AddRow
-              alwaysOpen
+            <button onClick={() => setComposing(true)} className="w-full rounded border border-zinc-800 px-3 py-2 text-left text-sm">+ Add to Backlog</button>
+            {composing && <TaskComposer
+              draftKey="tb_draft_backlog"
+              onCancel={() => setComposing(false)}
               ocConnected={ocConnected}
               ocServers={ocServers}
               ocServerOnlineById={ocServerOnlineById}
@@ -5323,11 +5212,9 @@ function BacklogView({
               onRefreshProjects={onRefreshProjects}
               defaultServerId={defaultServerId}
               defaultModel={defaultModel}
-              placeholder="＋ Add to Backlog… (~server @repo or prompt)"
-              hotkey="n"
               sections={sections}
-              onAdd={(raw, extra) => onAdd(raw, extra)}
-            />
+              onAdd={onAdd}
+            />}
 
             {backlogTasks.length === 0 ? (
               <p className="rounded-lg border border-zinc-900 bg-zinc-950/50 px-3 py-3 text-[12px] text-zinc-500">
@@ -9977,17 +9864,9 @@ function resolveLastWorkableTarget(
   return { server: ocServers[0]?.id || defaultServerId || "" };
 }
 
-function AddRow({
-  label,
-  placeholder,
-  hotkey,
-  alwaysOpen,
-  inline,
-  stageMode = false,
+function TaskComposer({
   draftKey,
   onCancel,
-  onCreated,
-  disableAgentAction = false,
   defaultToLastWorkableTarget = false,
   ocConnected = false,
   ocServers = [],
@@ -10003,16 +9882,8 @@ function AddRow({
   sections,
   onAdd,
 }: {
-  label?: string;
-  placeholder: string;
-  hotkey?: string;
-  alwaysOpen?: boolean;
-  inline?: boolean;
-  stageMode?: boolean;
-  draftKey?: string;
-  onCancel?: () => void;
-  onCreated?: () => void;
-  disableAgentAction?: boolean;
+  draftKey: string;
+  onCancel: () => void;
   defaultToLastWorkableTarget?: boolean;
   ocConnected?: boolean;
   ocServers?: OpenCodeServer[];
@@ -10026,12 +9897,15 @@ function AddRow({
   defaultServerId?: string;
   defaultModel?: string;
   sections: SectionMap;
-  onAdd: (raw: string, extra?: AddExtra) => void;
+  onAdd: (raw: string, extra?: AddExtra) => Promise<string | undefined>;
 }) {
-  const [open, setOpen] = useState(!!alwaysOpen);
-  const [v, setV] = useState(() => (draftKey ? load(draftKey, "") : ""));
-  const [showDetails, setShowDetails] = useState(stageMode);
-  const [titleOverride, setTitleOverride] = useState("");
+  const [v, setV] = useState(() => load(draftKey, ""));
+  const [showDetails, setShowDetails] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const submitting = useRef(false);
+  const [saveError, setSaveError] = useState(false);
+  const [pasteMark, setPasteMark] = useState<{ offset: number; scroll: number } | null>(null);
+  const dialogRef = useRef<HTMLDialogElement>(null);
   const initialTarget = defaultToLastWorkableTarget
     ? resolveLastWorkableTarget(ocServers, ocServerOnlineById, defaultServerId)
     : { server: defaultServerId, repo: "", model: "" };
@@ -10041,10 +9915,13 @@ function AddRow({
   const [showCustomFolder, setShowCustomFolder] = useState(false);
   const [customFolderDir, setCustomFolderDir] = useState("");
   const [refreshingProjects, setRefreshingProjects] = useState(false);
-  const containerRef = useRef<HTMLDivElement>(null);
-  const inputRef = useRef<HTMLInputElement>(null);
   const promptRef = useRef<HTMLTextAreaElement>(null);
-  const titleOverrideRef = useRef<HTMLInputElement>(null);
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current!;
+    dialog.showModal();
+    promptRef.current?.focus({ preventScroll: true });
+    return () => dialog.close();
+  }, []);
   const userTouchedTargetRef = useRef(false);
 
   useEffect(() => {
@@ -10058,25 +9935,6 @@ function AddRow({
       setPickedServerId(defaultServerId);
     }
   }, [defaultToLastWorkableTarget, defaultServerId, ocServers, ocServerOnlineById]);
-
-  useEffect(() => {
-    if (!hotkey) return;
-    const h = (e: KeyboardEvent) => {
-      if (
-        e.key.toLowerCase() === hotkey &&
-        !e.metaKey &&
-        !e.ctrlKey &&
-        !(e.target instanceof HTMLInputElement) &&
-        !(e.target instanceof HTMLTextAreaElement) &&
-        !(e.target instanceof HTMLSelectElement)
-      ) {
-        e.preventDefault();
-        setOpen(true);
-      }
-    };
-    window.addEventListener("keydown", h);
-    return () => window.removeEventListener("keydown", h);
-  }, [hotkey]);
 
   const isLongOrMultiline = v.includes("\n") || v.length > 140;
   const parsed = isLongOrMultiline
@@ -10095,28 +9953,12 @@ function AddRow({
     (pickedServerId === "none"
       ? ""
       : pickedServerId || (!userTouchedTargetRef.current && (parsed.repo || parsed.prompt) ? defaultServerId : ""));
-  const isAgentComposer = Boolean(effectiveServerId) && !inline;
+  const isAgentComposer = Boolean(effectiveServerId);
 
   useEffect(() => {
-    if (draftKey) {
-      save(draftKey, v);
-    }
+    save(draftKey, v);
   }, [draftKey, v]);
 
-  useEffect(() => {
-    if (!open) return;
-    if (isAgentComposer || stageMode) promptRef.current?.focus();
-    else inputRef.current?.focus();
-  }, [open, isAgentComposer, stageMode]);
-
-  useEffect(() => {
-    const el = promptRef.current;
-    if (!el) return;
-    el.style.height = "auto";
-    const maxPx = stageMode ? Math.round(window.innerHeight * 0.45) : 240;
-    const minPx = stageMode ? 150 : 54;
-    el.style.height = `${Math.max(minPx, Math.min(el.scrollHeight, maxPx))}px`;
-  }, [v, open, isAgentComposer, stageMode]);
   const activeSrvObj =
     ocServers.find((s) => s.id === (effectiveServerId || defaultServerId)) ?? ocServers[0];
   const discoveredProjects = ocProjectsByServer?.[effectiveServerId || defaultServerId] ?? [];
@@ -10140,7 +9982,7 @@ function AddRow({
     ? resolveRepoDir(effectiveRepo, effectiveServerId || defaultServerId, discoveredProjects)
     : activeSrvObj?.defaultDir;
 
-  // Slash (`/`) commands, skills & tools autocomplete state for AddRow
+  // Slash (`/`) commands, skills & tools autocomplete state for TaskComposer
   const [slashItems, setSlashItems] = useState<OpenCodeSlashItem[]>(() =>
     getCachedSlashItems(effectiveServerId || defaultServerId, effectiveRepoDir),
   );
@@ -10149,7 +9991,7 @@ function AddRow({
   const [forceSlashOpen, setForceSlashOpen] = useState(false);
 
   useEffect(() => {
-    if (!open || !isAgentComposer || !effectiveServerId) return;
+    if (!isAgentComposer || !effectiveServerId) return;
     let cancelled = false;
     void fetchSlashItemsForServer(effectiveServerId, effectiveRepoDir).then((items) => {
       if (!cancelled) setSlashItems(items);
@@ -10157,7 +9999,7 @@ function AddRow({
     return () => {
       cancelled = true;
     };
-  }, [open, isAgentComposer, effectiveServerId, effectiveRepoDir]);
+  }, [isAgentComposer, effectiveServerId, effectiveRepoDir]);
 
   const activeSlashToken = useMemo(() => {
     if (!isAgentComposer || !effectiveServerId) return null;
@@ -10269,596 +10111,331 @@ function AddRow({
     setShowCustomFolder(false);
   };
 
-  const closeComposer = () => {
-    if (!stageMode) {
-      setV("");
-      if (draftKey) save(draftKey, "");
-    }
-    setTitleOverride("");
-    setShowDetails(stageMode);
-    setShowCustomFolder(false);
-    setForceSlashOpen(false);
-    setSlashDismissedFor(null);
-    if (!alwaysOpen) setOpen(false);
-    onCancel?.();
-  };
-
-  const submit = (mode: "save" | "drive" | "agent" = "save") => {
-    const trimmedInput = v.trim();
-    if (!trimmedInput) return;
-    const customTitle = titleOverride.trim();
-    const agentMode = mode === "agent";
-    const serverToUse =
-      effectiveServerId || (agentMode ? defaultServerId : undefined);
-    const modelToUse = pickedModel || (serverToUse ? effectiveDefaultModel : undefined);
-    if (serverToUse) {
-      saveLastWorkableTarget({
-        server: serverToUse,
+  const submit = async (mode: "save" | "agent") => {
+    if (!v.trim() || submitting.current || (mode === "agent" && !effectiveServerId)) return;
+    submitting.current = true;
+    setBusy(true);
+    setSaveError(false);
+    try {
+      const id = await onAdd(deriveTitleFromPrompt(parsed.content || v), {
         repo: effectiveRepo || undefined,
-        model: pickedModel || undefined,
+        server: effectiveServerId || undefined,
+        model: pickedModel || effectiveDefaultModel || undefined,
+        ...(effectiveServerId ? { prompt: v } : { note: v }),
+        mode,
+        captureFields: { duration: parsed.duration, priority: parsed.priority, sectionName: mode === "save" ? parsed.sectionName : undefined },
       });
-    }
-    let rawForAdd = trimmedInput;
-    let promptForAdd = parsed.prompt;
-    let autoTitle = false;
-    let skipParse = false;
-    if (isAgentComposer) {
-      if (customTitle) {
-        rawForAdd = customTitle;
-        promptForAdd = trimmedInput;
-        skipParse = true;
-      } else if (parsed.prompt && !trimmedInput.includes("\n") && parsed.content && parsed.content.length <= 120) {
-        rawForAdd = parsed.content;
-        promptForAdd = parsed.prompt;
-      } else {
-        rawForAdd = deriveTitleFromPrompt(trimmedInput);
-        promptForAdd = trimmedInput;
-        autoTitle = true;
-        skipParse = true;
+      if (!id) {
+        setSaveError(true);
+        return;
       }
-    }
-    onAdd(rawForAdd, {
-      repo: effectiveRepo || undefined,
-      server: serverToUse || undefined,
-      model: modelToUse,
-      prompt: promptForAdd || undefined,
-      mode,
-      autoTitle,
-      skipParse,
-    });
-    setV("");
-    if (draftKey) save(draftKey, "");
-    setTitleOverride("");
-    onCreated?.();
-    userTouchedTargetRef.current = false;
-    if (defaultToLastWorkableTarget) {
-      const next = resolveLastWorkableTarget(ocServers, ocServerOnlineById, defaultServerId);
-      setPickedServerId(next.server);
-      setPickedRepo(next.repo || "");
-    }
-    setPickedModel("");
-    if (!alwaysOpen) {
-      setShowDetails(false);
-      setShowCustomFolder(false);
+      save(draftKey, "");
+      onCancel();
+    } catch {
+      setSaveError(true);
+    } finally {
+      submitting.current = false;
+      setBusy(false);
     }
   };
-
-  if (!open)
-    return (
-      <button
-        type="button"
-        className={`${
-          inline
-            ? "min-h-11 shrink-0 px-2"
-            : "flex min-h-10 w-full items-center justify-between gap-2 rounded-lg border border-zinc-800/80 bg-zinc-900/30 px-3 py-2 text-[13px] text-zinc-400 hover:border-zinc-700 hover:bg-zinc-900/80 hover:text-zinc-100 active:scale-[0.99]"
-        } text-left transition-all duration-150`}
-        onClick={() => setOpen(true)}
-      >
-        <span className="flex items-center gap-2 font-medium">
-          <span className="text-orange-500">+</span>
-          <span>{label || placeholder}</span>
-        </span>
-        {hotkey && !inline && (
-          <kbd className="rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 font-mono text-[10px] uppercase text-zinc-500">
-            {hotkey}
-          </kbd>
-        )}
-      </button>
-    );
 
   return (
-    <div
-      ref={containerRef}
-      onBlur={(e) => {
-        if (
-          !alwaysOpen &&
-          !inline &&
-          !showDetails &&
-          !showCustomFolder &&
-          !v.trim() &&
-          !titleOverride.trim() &&
-          !e.currentTarget.contains(e.relatedTarget as Node | null)
-        ) {
-          setOpen(false);
-        }
-      }}
-      className={
-        inline
-          ? "min-w-0 flex-1 py-1"
-          : stageMode
-            ? "flex flex-1 min-h-0 flex-col justify-between rounded-xl border border-zinc-800 bg-zinc-950/90 shadow-2xl shadow-black/50 transition-colors focus-within:border-zinc-700"
-            : "mt-1.5 overflow-hidden rounded-lg border border-zinc-700/80 bg-zinc-900/90 shadow-lg shadow-black/40 transition-colors focus-within:border-zinc-600"
-      }
-    >
-      {stageMode && (
-        <div className="flex items-center justify-between gap-3 border-b border-zinc-800/80 px-5 py-3">
-          <div className="flex min-w-0 items-center gap-2.5">
-            <span className="h-2 w-2 shrink-0 rounded-full bg-orange-500" />
-            <h2 className="truncate text-[15px] font-semibold text-zinc-100">
-              {label || "New Task"}
-            </h2>
-            <span className="hidden sm:inline-block rounded border border-zinc-800 bg-zinc-900 px-2 py-0.5 font-mono text-[10.5px] text-zinc-400">
-              {targetLabel}
-            </span>
-          </div>
-          <div className="flex shrink-0 items-center gap-2">
-            {v.trim() && (
-              <button
-                type="button"
-                onClick={() => {
-                  setV("");
-                  if (draftKey) save(draftKey, "");
-                  promptRef.current?.focus();
-                }}
-                className="min-h-9 rounded px-2.5 text-[12px] text-zinc-500 hover:bg-zinc-900 hover:text-zinc-300"
-              >
-                Clear draft
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={closeComposer}
-              className="inline-flex min-h-11 min-w-11 items-center justify-center rounded-md border border-zinc-800 bg-zinc-900/80 px-2.5 text-[12px] text-zinc-400 hover:border-zinc-700 hover:text-zinc-100"
-              title="Close composer (Esc)"
-              aria-label="Close composer"
-            >
-              Esc ✕
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* Row 1: Prompt-first input for Agent targets, Task Title for Human */}
-      <div
-        className={`flex items-start gap-1.5 ${
-          inline ? "" : stageMode ? "flex-1 px-5 pt-4 pb-3" : "px-3 pt-2.5 pb-2"
-        }`}
-      >
-        {isAgentComposer || stageMode ? (
-          <textarea
-            ref={promptRef}
-            rows={stageMode ? 6 : 2}
-            className={`min-w-0 flex-1 resize-none bg-transparent leading-relaxed text-zinc-100 outline-none placeholder:text-zinc-500 ${
-              stageMode ? "text-[14.5px]" : "text-[13px]"
-            }`}
-            placeholder={
-              effectiveServerId
-                ? `Prompt for ${targetLabel}… (/ for skills, title auto-generated)`
-                : placeholder
+    <dialog ref={dialogRef} aria-label="New task" className="task-composer"
+      onCancel={(event) => { event.preventDefault(); if (!busy) onCancel(); }}
+      onKeyDown={(event) => event.stopPropagation()}>
+      <fieldset disabled={busy} className="flex min-h-0 flex-1 flex-col">
+        <header className="flex items-center justify-between border-b border-zinc-800 px-5 py-2">
+          <h2 className="text-base font-semibold">New task</h2>
+          <button aria-label="Close and keep draft" onClick={onCancel} className="size-10 text-xl text-zinc-400">×</button>
+        </header>
+        <textarea ref={promptRef} aria-label="Task description" placeholder="Write a task…" value={v}
+          className="min-h-32 flex-1 resize-none overscroll-contain bg-transparent px-5 py-4 text-base leading-relaxed outline-none"
+          onChange={(e) => {
+            setV(e.target.value);
+            setForceSlashOpen(false);
+          }}
+          onPaste={(e) => {
+            const text = e.clipboardData.getData("text/plain");
+            if (text.length >= 300 || text.split("\n").length >= 5) {
+              setPasteMark({ offset: e.currentTarget.selectionStart, scroll: e.currentTarget.scrollTop });
             }
-            value={v}
-            onChange={(e) => {
-              setV(e.target.value);
-              setForceSlashOpen(false);
-            }}
-            onKeyDown={(e) => {
-              if (isSlashMenuOpen && filteredSlashItems.length > 0) {
-                if (e.key === "ArrowDown") {
-                  e.preventDefault();
-                  setSlashIndex((i) => (i + 1) % filteredSlashItems.length);
-                  return;
-                }
-                if (e.key === "ArrowUp") {
-                  e.preventDefault();
-                  setSlashIndex(
-                    (i) => (i - 1 + filteredSlashItems.length) % filteredSlashItems.length,
-                  );
-                  return;
-                }
-                if (
-                  e.key === "Tab" ||
-                  (e.key === "Enter" && !e.metaKey && !e.ctrlKey && !e.shiftKey)
-                ) {
-                  const picked = filteredSlashItems[slashIndex] ?? filteredSlashItems[0];
-                  if (picked) {
-                    e.preventDefault();
-                    applySlashSelection(picked);
-                    return;
-                  }
-                }
-                if (e.key === "Escape") {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  setForceSlashOpen(false);
-                  setSlashDismissedFor(v);
-                  return;
-                }
+          }}
+          onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing) return;
+            if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+              e.preventDefault();
+              void submit(effectiveServerId ? "agent" : "save");
+            } else if (isSlashMenuOpen) {
+              if (e.key === "Tab") {
+                e.preventDefault();
+                applySlashSelection(filteredSlashItems[slashIndex] ?? filteredSlashItems[0]);
               }
-              if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+              if (e.key === "ArrowDown" || e.key === "ArrowUp") {
                 e.preventDefault();
-                setForceSlashOpen(false);
-                submit(disableAgentAction ? "save" : "agent");
-              } else if (e.key === "Enter" && !e.shiftKey) {
-                e.preventDefault();
-                setForceSlashOpen(false);
-                submit("save");
-              } else if (e.key === "Escape") {
-                e.preventDefault();
-                closeComposer();
+                const step = e.key === "ArrowDown" ? 1 : -1;
+                setSlashIndex((i) => (i + step + filteredSlashItems.length) % filteredSlashItems.length);
               }
-            }}
-          />
-        ) : (
-          <input
-            ref={inputRef}
-            className={
-              inline
-                ? input
-                : "min-w-0 flex-1 bg-transparent text-[13.5px] font-medium text-zinc-100 outline-none placeholder:font-normal placeholder:text-zinc-500"
+              if (e.key === "Escape") { e.preventDefault(); setForceSlashOpen(false); setSlashDismissedFor(v); }
             }
-            placeholder={placeholder}
-            value={v}
-            onChange={(e) => setV(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-                e.preventDefault();
-                submit(disableAgentAction ? "save" : "agent");
-              } else if (e.key === "Enter") {
-                e.preventDefault();
-                submit("save");
-              } else if (e.key === "Escape") {
-                e.preventDefault();
-                closeComposer();
-              }
-            }}
-          />
-        )}
-        {!inline && !alwaysOpen && (
-          <button
-            type="button"
-            onClick={closeComposer}
-            className="shrink-0 rounded px-1.5 py-0.5 text-[12px] text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
-            title="Cancel (Esc)"
-            aria-label="Cancel"
+          }} />
+        {pasteMark && <button className="self-start px-5 py-2 text-xs text-sky-300" onClick={() => {
+          const editor = promptRef.current!;
+          editor.focus({ preventScroll: true });
+          editor.setSelectionRange(pasteMark.offset, pasteMark.offset);
+          editor.scrollTop = pasteMark.scroll;
+          setPasteMark(null);
+        }}>↶ Back to before paste</button>}
+        {isSlashMenuOpen && (
+          <div
+            role="listbox"
+            aria-label="Slash commands, skills, and tools"
+            className="mx-2 mb-2 max-h-52 overflow-y-auto rounded-lg border border-zinc-700/90 bg-zinc-950 p-1 shadow-xl"
           >
-            ×
-          </button>
-        )}
-      </div>
-
-      {isSlashMenuOpen && (
-        <div
-          role="listbox"
-          aria-label="Slash commands, skills, and tools"
-          className="mx-2 mb-2 max-h-52 overflow-y-auto rounded-lg border border-zinc-700/90 bg-zinc-950 p-1 shadow-xl"
-        >
-          <div className="mb-1 flex items-center justify-between border-b border-zinc-800/80 px-2 py-1 font-mono text-[10px] uppercase tracking-wider text-zinc-500">
-            <span>Commands · Skills · Tools ({effectiveServerId})</span>
-            <span>↑↓ · ↵/Tab · Esc</span>
-          </div>
-          {filteredSlashItems.map((item, idx) => {
-            const active = idx === slashIndex;
-            const badgeCls =
-              item.kind === "command"
-                ? "border-orange-500/40 bg-orange-950/50 text-orange-300"
-                : item.kind === "skill"
-                  ? "border-sky-500/40 bg-sky-950/50 text-sky-300"
-                  : "border-emerald-500/40 bg-emerald-950/50 text-emerald-300";
-            return (
-              <button
-                key={`${item.kind}:${item.id}`}
-                type="button"
-                role="option"
-                aria-selected={active}
-                onMouseEnter={() => setSlashIndex(idx)}
-                onMouseDown={(e) => {
-                  e.preventDefault();
-                  applySlashSelection(item);
-                }}
-                className={`flex w-full items-start justify-between gap-2 rounded-md px-2 py-1.5 text-left transition-colors ${
-                  active ? "bg-zinc-800/90 text-zinc-100" : "text-zinc-300 hover:bg-zinc-900"
-                }`}
-              >
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-1.5">
-                    <span className="font-mono text-[12px] font-semibold text-orange-400">
-                      /{item.id}
-                    </span>
-                    {item.argHint && (
-                      <span className="font-mono text-[10.5px] text-zinc-500">
-                        {item.argHint}
-                      </span>
-                    )}
-                  </div>
-                  <p className="truncate text-[11px] text-zinc-400">{item.description}</p>
-                </div>
-                <span
-                  className={`mt-0.5 shrink-0 rounded border px-1.5 py-0.5 font-mono text-[9px] uppercase tracking-wider ${badgeCls}`}
-                >
-                  {item.kind}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-      )}
-
-      {/* Row 2: Direct Target & Project Selection (always accessible in sidebar) */}
-      {!inline && (
-        <div className="space-y-2 border-t border-zinc-800/70 px-3 py-2 text-[12px]">
-          {/* Server Target Pills */}
-          <div className="flex flex-wrap items-center gap-1">
-            <button
-              type="button"
-              onClick={() => {
-                userTouchedTargetRef.current = true;
-                setPickedServerId("none");
-                setPickedRepo("");
-              }}
-              className={`inline-flex items-center gap-1 rounded px-2 py-0.5 font-mono text-[10.5px] transition-colors ${
-                !effectiveServerId
-                  ? "bg-zinc-200 font-medium text-zinc-950"
-                  : "bg-zinc-800/70 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
-              }`}
-            >
-              <span>Human</span>
-            </button>
-            {ocServers.map((s) => {
-              const active = effectiveServerId === s.id;
-              const online = ocServerOnlineById[s.id];
+            <div className="mb-1 flex items-center justify-between border-b border-zinc-800/80 px-2 py-1 font-mono text-[10px] uppercase tracking-wider text-zinc-500">
+              <span>Commands · Skills · Tools ({effectiveServerId})</span>
+              <span>↑↓ · Tab · Esc</span>
+            </div>
+            {filteredSlashItems.map((item, idx) => {
+              const active = idx === slashIndex;
+              const badgeCls =
+                item.kind === "command"
+                  ? "border-orange-500/40 bg-orange-950/50 text-orange-300"
+                  : item.kind === "skill"
+                    ? "border-sky-500/40 bg-sky-950/50 text-sky-300"
+                    : "border-emerald-500/40 bg-emerald-950/50 text-emerald-300";
               return (
                 <button
-                  key={s.id}
+                  key={`${item.kind}:${item.id}`}
                   type="button"
-                  onClick={() => {
-                    userTouchedTargetRef.current = true;
-                    const nextRepos = mergeRepos(
-                      s.repos?.length ? s.repos : KNOWN_REPOS,
-                      ocProjectsByServer?.[s.id] ?? [],
-                    );
-                    setPickedServerId(s.id);
-                    if (pickedRepo && !nextRepos.some((r) => r.label === pickedRepo)) {
-                      setPickedRepo(nextRepos[0]?.label ?? "");
-                    }
+                  role="option"
+                  aria-selected={active}
+                  onMouseEnter={() => setSlashIndex(idx)}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    applySlashSelection(item);
                   }}
-                  className={`inline-flex items-center gap-1.5 rounded px-2 py-0.5 font-mono text-[10.5px] transition-colors ${
-                    active
-                      ? "bg-zinc-200 font-medium text-zinc-950"
-                      : "bg-zinc-800/70 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+                  className={`flex w-full items-start justify-between gap-2 rounded-md px-2 py-1.5 text-left transition-colors ${
+                    active ? "bg-zinc-800/90 text-zinc-100" : "text-zinc-300 hover:bg-zinc-900"
                   }`}
                 >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-mono text-[12px] font-semibold text-orange-400">
+                        /{item.id}
+                      </span>
+                      {item.argHint && (
+                        <span className="font-mono text-[10.5px] text-zinc-500">
+                          {item.argHint}
+                        </span>
+                      )}
+                    </div>
+                    <p className="truncate text-[11px] text-zinc-400">{item.description}</p>
+                  </div>
                   <span
-                    className={`h-1.5 w-1.5 rounded-full ${
-                      online
-                        ? active
-                          ? "bg-orange-600"
-                          : "bg-orange-500"
-                        : "bg-zinc-600"
-                    }`}
-                  />
-                  <span>{s.id}</span>
+                    className={`mt-0.5 shrink-0 rounded border px-1.5 py-0.5 font-mono text-[9px] uppercase tracking-wider ${badgeCls}`}
+                  >
+                    {item.kind}
+                  </span>
                 </button>
               );
             })}
           </div>
+        )}
 
-          {/* Project Selector Row */}
-          <div className="flex items-center gap-1.5">
-            <select
-              aria-label="Project repository"
-              value={effectiveRepo}
-              onChange={(e) => {
-                if (e.target.value === "__add_custom__") {
-                  setShowCustomFolder(true);
-                  return;
-                }
-                userTouchedTargetRef.current = true;
-                setShowCustomFolder(false);
-                if (e.target.value && (pickedServerId === "none" || !pickedServerId)) {
-                  setPickedServerId(effectiveServerId || defaultServerId || ocServers[0]?.id || "local");
-                }
-                setPickedRepo(e.target.value);
-              }}
-              className="min-w-0 flex-1 rounded border border-zinc-800 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-200 outline-none transition-colors hover:border-zinc-700 focus:border-orange-500/70"
-            >
-              <option value="">~ ({activeSrvObj?.defaultDir || "/Users/justinyu"})</option>
-              <RepoSelectOptions repos={serverRepos} favoriteProjects={favoriteProjects} />
-              <option value="__add_custom__">+ Open other folder…</option>
-            </select>
-
-            {onRefreshProjects && (
+        {showDetails && (
+          <div className="space-y-2 border-t border-zinc-800/70 px-3 py-2 text-[12px]">
+            {/* Server Target Pills */}
+            <div className="flex flex-wrap items-center gap-1">
               <button
                 type="button"
-                disabled={refreshingProjects}
-                onClick={async () => {
-                  setRefreshingProjects(true);
-                  try {
-                    await onRefreshProjects(effectiveServerId || defaultServerId);
-                  } finally {
-                    setRefreshingProjects(false);
-                  }
+                onClick={() => {
+                  userTouchedTargetRef.current = true;
+                  setPickedServerId("none");
+                  setPickedRepo("");
                 }}
-                title="Refresh projects from OpenCode"
-                className="shrink-0 rounded border border-zinc-800 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-400 transition-colors hover:border-zinc-700 hover:text-zinc-200 disabled:opacity-50"
-              >
-                {refreshingProjects ? "…" : "⟳"}
-              </button>
-            )}
-
-            {isAgentComposer && (
-              <button
-                type="button"
-                onClick={handleToggleSlashButton}
-                title="Browse /commands, skills, and tools"
-                aria-label="Slash commands and skills"
-                className={`shrink-0 rounded border px-2 py-1 font-mono text-[10.5px] transition-colors ${
-                  isSlashMenuOpen
-                    ? "border-orange-500/60 bg-orange-950/50 text-orange-300"
-                    : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+                className={`inline-flex items-center gap-1 rounded px-2 py-0.5 font-mono text-[10.5px] transition-colors ${
+                  !effectiveServerId
+                    ? "bg-zinc-200 font-medium text-zinc-950"
+                    : "bg-zinc-800/70 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
                 }`}
               >
-                /
+                <span>Human</span>
               </button>
+              {ocServers.map((s) => {
+                const active = effectiveServerId === s.id;
+                const online = ocServerOnlineById[s.id];
+                return (
+                  <button
+                    key={s.id}
+                    type="button"
+                    onClick={() => {
+                      userTouchedTargetRef.current = true;
+                      const nextRepos = mergeRepos(
+                        s.repos?.length ? s.repos : KNOWN_REPOS,
+                        ocProjectsByServer?.[s.id] ?? [],
+                      );
+                      setPickedServerId(s.id);
+                      if (pickedRepo && !nextRepos.some((r) => r.label === pickedRepo)) {
+                        setPickedRepo(nextRepos[0]?.label ?? "");
+                      }
+                    }}
+                    className={`inline-flex items-center gap-1.5 rounded px-2 py-0.5 font-mono text-[10.5px] transition-colors ${
+                      active
+                        ? "bg-zinc-200 font-medium text-zinc-950"
+                        : "bg-zinc-800/70 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+                    }`}
+                  >
+                    <span
+                      className={`h-1.5 w-1.5 rounded-full ${
+                        online
+                          ? active
+                            ? "bg-orange-600"
+                            : "bg-orange-500"
+                          : "bg-zinc-600"
+                      }`}
+                    />
+                    <span>{s.id}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Project Selector Row */}
+            <div className="flex items-center gap-1.5">
+              <select
+                aria-label="Project repository"
+                value={effectiveRepo}
+                onChange={(e) => {
+                  if (e.target.value === "__add_custom__") {
+                    setShowCustomFolder(true);
+                    return;
+                  }
+                  userTouchedTargetRef.current = true;
+                  setShowCustomFolder(false);
+                  if (e.target.value && (pickedServerId === "none" || !pickedServerId)) {
+                    setPickedServerId(effectiveServerId || defaultServerId || ocServers[0]?.id || "local");
+                  }
+                  setPickedRepo(e.target.value);
+                }}
+                className="min-w-0 flex-1 rounded border border-zinc-800 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-200 outline-none transition-colors hover:border-zinc-700 focus:border-orange-500/70"
+              >
+                <option value="">~ ({activeSrvObj?.defaultDir || "/Users/justinyu"})</option>
+                <RepoSelectOptions repos={serverRepos} favoriteProjects={favoriteProjects} />
+                <option value="__add_custom__">+ Open other folder…</option>
+              </select>
+
+              {onRefreshProjects && (
+                <button
+                  type="button"
+                  disabled={refreshingProjects}
+                  onClick={async () => {
+                    setRefreshingProjects(true);
+                    try {
+                      await onRefreshProjects(effectiveServerId || defaultServerId);
+                    } finally {
+                      setRefreshingProjects(false);
+                    }
+                  }}
+                  title="Refresh projects from OpenCode"
+                  className="shrink-0 rounded border border-zinc-800 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-400 transition-colors hover:border-zinc-700 hover:text-zinc-200 disabled:opacity-50"
+                >
+                  {refreshingProjects ? "…" : "⟳"}
+                </button>
+              )}
+
+              {isAgentComposer && (
+                <button
+                  type="button"
+                  onClick={handleToggleSlashButton}
+                  title="Browse /commands, skills, and tools"
+                  aria-label="Slash commands and skills"
+                  className={`shrink-0 rounded border px-2 py-1 font-mono text-[10.5px] transition-colors ${
+                    isSlashMenuOpen
+                      ? "border-orange-500/60 bg-orange-950/50 text-orange-300"
+                      : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+                  }`}
+                >
+                  /
+                </button>
+              )}
+
+            </div>
+
+            {showCustomFolder && (
+              <div className="flex w-full items-center gap-1.5 rounded border border-zinc-800 bg-zinc-950/80 p-1.5">
+                <input
+                  type="text"
+                  placeholder={`Path (e.g. ~/Develop/my-project or ${activeSrvObj?.defaultDir || "/Users/justinyu"}/...)`}
+                  value={customFolderDir}
+                  onChange={(e) => setCustomFolderDir(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      handleAddCustomFolder();
+                    }
+                    if (e.key === "Escape") setShowCustomFolder(false);
+                  }}
+                  className="min-w-0 flex-1 rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono text-[11px] text-zinc-200 outline-none placeholder:text-zinc-600 focus:border-orange-500"
+                  autoFocus
+                />
+                <button
+                  type="button"
+                  onClick={handleAddCustomFolder}
+                  className="shrink-0 rounded bg-orange-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-orange-500"
+                >
+                  Add
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowCustomFolder(false)}
+                  className="shrink-0 px-1 text-[11px] text-zinc-500 hover:text-zinc-300"
+                >
+                  ×
+                </button>
+              </div>
             )}
 
             {effectiveServerId && (
-              <button
-                type="button"
-                onClick={() => setShowDetails((s) => !s)}
-                className={`shrink-0 rounded border px-2 py-1 font-mono text-[10.5px] transition-colors ${
-                  showDetails || titleOverride.trim() || pickedModel
-                    ? "border-zinc-700 bg-zinc-800 text-zinc-200"
-                    : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
-                }`}
-                title="Toggle model & optional title"
-              >
-                {showDetails ? "Less" : "Options ▾"}
-              </button>
-            )}
-          </div>
-
-          {showCustomFolder && (
-            <div className="flex w-full items-center gap-1.5 rounded border border-zinc-800 bg-zinc-950/80 p-1.5">
-              <input
-                type="text"
-                placeholder={`Path (e.g. ~/Develop/my-project or ${activeSrvObj?.defaultDir || "/Users/justinyu"}/...)`}
-                value={customFolderDir}
-                onChange={(e) => setCustomFolderDir(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    handleAddCustomFolder();
-                  }
-                  if (e.key === "Escape") setShowCustomFolder(false);
-                }}
-                className="min-w-0 flex-1 rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono text-[11px] text-zinc-200 outline-none placeholder:text-zinc-600 focus:border-orange-500"
-                autoFocus
-              />
-              <button
-                type="button"
-                onClick={handleAddCustomFolder}
-                className="shrink-0 rounded bg-orange-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-orange-500"
-              >
-                Add
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowCustomFolder(false)}
-                className="shrink-0 px-1 text-[11px] text-zinc-500 hover:text-zinc-300"
-              >
-                ×
-              </button>
-            </div>
-          )}
-
-          {/* Optional Model & Custom Title Override */}
-          {showDetails && effectiveServerId && (
-            <div className="space-y-2 pt-0.5">
-              <div className="flex items-center gap-2">
-                <span className="w-11 shrink-0 font-mono text-[10.5px] text-zinc-500">Model</span>
-                <ModelSelect
-                  ariaLabel="OpenCode model"
-                  value={pickedModel}
-                  onChange={(val) => {
-                    userTouchedTargetRef.current = true;
-                    setPickedModel(val);
-                  }}
-                  models={serverModels}
-                  favoriteModels={favoriteModels}
-                  favoriteProjects={favoriteProjects}
-                  defaultLabel={
-                    effectiveDefaultModel
-                      ? `Default (${shortModelLabel(effectiveDefaultModel, serverModels)})`
-                      : defaultModelObj
-                        ? `Default (${defaultModelObj.name})`
-                        : "Default model"
-                  }
-                  wrapperClassName="flex min-w-0 flex-1 items-center gap-1"
-                  className="min-w-0 flex-1 truncate rounded border border-zinc-800 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-200 outline-none transition-colors hover:border-zinc-700 focus:border-orange-500/70"
-                />
-              </div>
-              <div className="flex items-center gap-2">
-                <span className="w-11 shrink-0 font-mono text-[10.5px] text-zinc-500">Title</span>
-                <input
-                  ref={titleOverrideRef}
-                  type="text"
-                  value={titleOverride}
-                  onChange={(e) => setTitleOverride(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-                      e.preventDefault();
-                      submit(disableAgentAction ? "save" : "agent");
-                    } else if (e.key === "Enter") {
-                      e.preventDefault();
-                      submit("save");
-                    } else if (e.key === "Escape") {
-                      e.preventDefault();
-                      closeComposer();
+              <div className="space-y-2 pt-0.5">
+                <div className="flex items-center gap-2">
+                  <span className="w-11 shrink-0 font-mono text-[10.5px] text-zinc-500">Model</span>
+                  <ModelSelect
+                    ariaLabel="OpenCode model"
+                    value={pickedModel}
+                    onChange={(val) => {
+                      userTouchedTargetRef.current = true;
+                      setPickedModel(val);
+                    }}
+                    models={serverModels}
+                    favoriteModels={favoriteModels}
+                    favoriteProjects={favoriteProjects}
+                    defaultLabel={
+                      effectiveDefaultModel
+                        ? `Default (${shortModelLabel(effectiveDefaultModel, serverModels)})`
+                        : defaultModelObj
+                          ? `Default (${defaultModelObj.name})`
+                          : "Default model"
                     }
-                  }}
-                  placeholder="Optional — auto-generated from prompt"
-                  className="min-w-0 flex-1 rounded border border-zinc-800 bg-zinc-950 px-2 py-1 text-[11.5px] text-zinc-200 outline-none placeholder:text-zinc-600 focus:border-zinc-700"
-                />
+                    wrapperClassName="flex min-w-0 flex-1 items-center gap-1"
+                    className="min-w-0 flex-1 truncate rounded border border-zinc-800 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-200 outline-none transition-colors hover:border-zinc-700 focus:border-orange-500/70"
+                  />
+                </div>
               </div>
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* Row 3: Action Footer */}
-      {!inline && (
-        <div className="flex items-center justify-between gap-2 border-t border-zinc-800/70 bg-zinc-950/50 px-3 py-1.5">
-          <span className="flex items-center gap-1.5 truncate font-mono text-[10.5px] text-zinc-500">
-            {disableAgentAction ? (
-              "Backlog · ↵ to save"
-            ) : !effectiveServerId ? (
-              "Human task · ↵ to save"
-            ) : (
-              <>
-                <span
-                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                    isTargetServerOnline ? "bg-emerald-400" : "bg-zinc-600"
-                  }`}
-                />
-                <span className="truncate">
-                  {isTargetServerOnline ? `${targetLabel} ready` : `${targetLabel} offline`}
-                </span>
-              </>
-            )}
-          </span>
-          <div className="flex shrink-0 items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => submit("save")}
-              disabled={!v.trim()}
-              className="rounded border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-[11.5px] font-medium text-zinc-200 transition-colors hover:border-zinc-700 hover:bg-zinc-800 active:translate-y-px disabled:pointer-events-none disabled:opacity-40"
-            >
-              Save ↵
-            </button>
-            {!disableAgentAction && effectiveServerId && (
-              <button
-                type="button"
-                onClick={() => submit("agent")}
-                disabled={!v.trim()}
-                className="rounded bg-orange-600 px-2.5 py-1 text-[11.5px] font-medium text-white transition-colors hover:bg-orange-500 active:translate-y-px disabled:pointer-events-none disabled:opacity-40"
-              >
-                {isTargetServerOnline ? "Run ⌘↵" : "Queue ⌘↵"}
-              </button>
             )}
           </div>
-        </div>
-      )}
-    </div>
+        )}
+
+        {saveError && <p role="alert" className="px-5 py-2 text-sm text-orange-300">Couldn’t save. Your draft is here.</p>}
+        <footer className="flex items-center justify-between gap-2 border-t border-zinc-800 px-4 py-3">
+          <button type="button" aria-expanded={showDetails} aria-label="Agent settings" onClick={() => setShowDetails(!showDetails)}
+            className="min-w-0 truncate rounded px-2 py-2 text-xs text-zinc-400 hover:bg-zinc-800">{targetLabel} ▾</button>
+          <div className="flex shrink-0 gap-2">
+            <button disabled={!v.trim()} className="rounded px-4 py-2 text-sm hover:bg-zinc-800 disabled:opacity-40" onClick={() => void submit("save")}>Save</button>
+            {effectiveServerId && <button disabled={!v.trim()} title="Run (⌘/Ctrl+Enter)" className="rounded bg-orange-500 px-5 py-2 text-sm font-semibold text-zinc-950 hover:bg-orange-400 disabled:opacity-40" onClick={() => void submit("agent")}>{isTargetServerOnline ? "Run" : "Queue"}</button>}
+          </div>
+        </footer>
+      </fieldset>
+    </dialog>
   );
 }
 
@@ -12156,8 +11733,8 @@ function RefPanel({ onClose }: { onClose: () => void }) {
       items: [
         { label: "New Focus task", keys: ["N"] },
         { label: "New Buffer task", keys: ["B"] },
-        { label: "Save task", keys: ["↵"] },
-        { label: "Create & start agent", keys: ["⌘", "↵"] },
+        { label: "New line in task", keys: ["↵"] },
+        { label: "Save & run", keys: ["⌘/Ctrl", "↵"] },
       ],
     },
     {

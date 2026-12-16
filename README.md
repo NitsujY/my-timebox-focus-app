@@ -45,8 +45,8 @@ The app maps Todoist sections (matched by name, case-insensitive) to a daily wor
 | Section | Role |
 |---|---|
 | **Focus** | Today's top tasks (keep ≤ 3). Rendered as cards with a ▶ Start button. |
-| **Buffer** | Adhoc capture. Quick-add strip on top; chips start a fast 15/25m timebox. |
-| **Backlog** | Everything else. Its own tab for daily review (count in the tab), with an always-open quick-add at the top — new items land right beneath it; also behind a "Pull from Backlog" drawer in Focus. Click a task to move it into Focus. |
+| **Buffer** | Ad hoc work. Use **Add to Buffer** or `B` to open the task editor. |
+| **Backlog** | Everything else. Its own tab for daily review (count in the tab), with an **Add to Backlog** entry — saved items land beneath it; also behind a "Pull from Backlog" drawer in Focus. Click a task to move it into Focus. |
 | **Done** | Finished today. Listed in the Review tab; **Archive All** closes them all (end-of-day ritual). |
 
 Tasks in no section are treated as Backlog. Section IDs are cached in localStorage and re-resolved on every sync, so renames are picked up automatically. To switch project/token, click **Reset** in the header (clears localStorage).
@@ -54,8 +54,8 @@ Tasks in no section are treated as Backlog. Section IDs are cached in localStora
 ## Use
 
 - **Task rows**: every task is a compact single-line row (▶ Start always visible). Tap a row to expand it in place — edit title (Enter/blur saves), notes (auto-saves after 500ms and on collapse), duration chips, two-step delete with 3s **Undo** toast. Only one row expands at a time; tap outside or `Esc` collapses (auto-saving).
-- **Fast add**: each section has a ghost "＋ Add…" row; input stays open after Enter for rapid entry. Supports mini syntax: `Fix VPN 15m #Focus p1` (duration, target section, priority — p1 = urgent). Desktop: `N` opens the Focus input, `B` the Buffer input, `?` toggles the help panel.
-- **Focus tab**: Buffer rows on top, then Focus rows (max 3, warning banner above that). If Focus is empty and Backlog isn't, a morning banner prompts you to plan your day. Backlog rows pull into Focus via the `→` button.
+- **New tasks**: `N` opens the wide editor from Focus or Backlog; `B` opens it for Buffer when configured. Enter makes a new line. **Save** keeps your place; **Run** (`⌘/Ctrl+Enter`) saves the task and opens it in Focus. An offline agent target shows **Queue**. Esc keeps the draft. Short entries still accept hints such as `15m` and `p1`.
+- **Focus tab**: The sidebar groups tasks by **Needs your answer**, **Agent running**, **Ready for review**, and **Focus queue**. Selecting a task opens its details independently of the agent’s status.
 - **Timer**: fullscreen countdown with progress ring. `Space` (or tap anywhere) pause/resume, `Enter` complete, `Esc` exit. Time's up → alarm, notification, and a complete/extend/stop prompt.
 - **Review tab**: today's stats (focused minutes, completions, planned-vs-actual %) and a table of Done tasks — planned (Todoist duration) vs actual (local session log) vs delta. **Archive All** closes every Done task and shows "Day complete ✓".
 

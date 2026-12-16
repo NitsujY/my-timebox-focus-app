@@ -53,3 +53,36 @@ button, a, select {
 .celebrate-pop {
   animation: pop 0.5s ease-out;
 }
+
+.queue-lane {
+  border-top: 1px solid #27272a;
+  padding-top: .6rem;
+}
+.queue-heading {
+  display: flex;
+  align-items: center;
+  gap: .4rem;
+  padding: .4rem .35rem;
+  font-size: .875rem;
+  font-weight: 600;
+}
+.task-composer[open] {
+  display: flex;
+  flex-direction: column;
+  margin: auto;
+  width: min(48rem, calc(100% - 2rem));
+  height: min(38rem, 85dvh);
+  max-height: calc(100dvh - 2rem);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  color: #f4f4f5;
+  background: #18181b;
+  border: 1px solid #3f3f46;
+  border-radius: .875rem;
+  box-shadow: 0 20px 80px #0008;
+}
+.task-composer::backdrop { background: #09090bbd; }
+.task-composer button:focus-visible { outline: 2px solid #fafafa; outline-offset: -2px; }
+@media (max-width: 600px) {
+  .task-composer[open] { width: calc(100% - 1rem); height: 88dvh; }
+}
