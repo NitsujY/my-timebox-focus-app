@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   createAndPromptOpenCodeSession, fetchOpenCodeSessionSummary, fetchOpenCodeSnapshot,
-  formAnswer, interruptOpenCodeSession, replyOpenCodeForm, replyOpenCodePermission,
+  OpenCodeConnectionError, OpenCodeHttpError, formAnswer, interruptOpenCodeSession, replyOpenCodeForm, replyOpenCodePermission,
   sendOpenCodePrompt, switchOpenCodeSessionModel,
 } from '../src/opencode.ts';
 
@@ -145,4 +145,26 @@ test('directory-scoped skills are fetched and attached on session start', async 
     promptText: '/local-only run check',
   });
   assert.deepEqual(writes[1][1].skills, [{ id: 'local-only' }]);
+});
+
+
+test('dispatch distinguishes a rejected prompt from a connection failure', async (t) => {
+  const request = t.mock.method(globalThis, 'fetch', async () =>
+    Response.json({ error: { message: 'Unknown model' } }, { status: 422 }));
+  await assert.rejects(sendOpenCodePrompt('ses_check', 'Start', 'local', { preserveForms: true }),
+    (error) => error instanceof OpenCodeHttpError && error.status === 422 && /Unknown model/.test(error.message));
+  request.mock.mockImplementation(async () => { throw new TypeError('Failed to fetch'); });
+  await assert.rejects(createAndPromptOpenCodeSession({ directory: '/test', promptText: 'Start' }),
+    OpenCodeConnectionError);
+});
+
+test('an unreachable server is probed without fetching its models or projects', async (t) => {
+  const paths = [];
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    paths.push(new URL(url, 'http://localhost').pathname);
+    throw new TypeError('Failed to fetch');
+  });
+  assert.equal((await fetchOpenCodeSnapshot()).connected, false);
+  assert.ok(paths.length > 0);
+  assert.ok(paths.every((path) => path.endsWith('/session')));
 });

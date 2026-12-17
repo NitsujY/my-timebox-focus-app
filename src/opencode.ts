@@ -1428,13 +1428,14 @@ async function fetchSingleServerSnapshot(srv: OpenCodeServer, linkedSessions: Se
   const base = resolveOpenCodeBase(srv.endpoint);
   const headers = buildServerHeaders(srv);
   try {
-    const [sesRes, actRes, models, projects] = await Promise.all([
-      fetch(`${base}/session?limit=30&order=desc`, { headers }),
+    const sesRes = await fetch(`${base}/session?limit=30&order=desc`, { headers });
+    if (!sesRes.ok) throw new Error("Session list unavailable");
+    const [actRes, models, projects] = await Promise.all([
       fetch(`${base}/session/active`, { headers }),
       fetchServerModels(srv),
       fetchServerProjects(srv),
     ]);
-    if (!sesRes.ok || !actRes.ok) throw new Error("Incomplete session snapshot");
+    if (!actRes.ok) throw new Error("Incomplete session snapshot");
     const sesJson = (await sesRes.json()) as { data: OpenCodeSessionInfo[] };
     const { data: activeMap } = (await actRes.json()) as { data: Record<string, { type: string }> };
     const directories = new Set([""]);
@@ -1573,6 +1574,36 @@ function toApiFileAttachments(files?: OpenCodeFileAttachment[]) {
   }));
 }
 
+export class OpenCodeConnectionError extends Error {}
+
+export class OpenCodeHttpError extends Error {
+  readonly status: number;
+
+  constructor(action: string, status: number, detail: string) {
+    super(`${action}: HTTP ${status}${detail ? ` — ${detail}` : ""}`);
+    this.status = status;
+  }
+}
+
+async function dispatchRequest(action: string, url: string, init: RequestInit): Promise<Response> {
+  const response = await fetch(url, init).catch((error: unknown) => {
+    throw new OpenCodeConnectionError(`${action}: ${error instanceof Error ? error.message : "Connection failed"}`);
+  });
+  if (!response.ok) {
+    const body = await response.text().catch(() => "");
+    let detail = response.statusText;
+    try {
+      const data = JSON.parse(body);
+      const message = data?.message ?? data?.error?.message ?? data?.error;
+      if (typeof message === "string") detail = message;
+    } catch {
+      if (!body.trimStart().startsWith("<")) detail = body.trim() || detail;
+    }
+    throw new OpenCodeHttpError(action, response.status, detail.slice(0, 300));
+  }
+  return response;
+}
+
 export async function createAndPromptOpenCodeSession(opts: {
   title?: string;
   directory: string;
@@ -1591,7 +1622,7 @@ export async function createAndPromptOpenCodeSession(opts: {
     opts.modelKey || srv.defaultModel || cfg.defaultModel || discoveredDefaultModel;
   const modelRef = parseModelKey(effectiveModelKey);
   const cleanTitle = opts.title?.trim();
-  const createRes = await fetch(`${base}/session`, {
+  const createRes = await dispatchRequest(`Create session on ${srv.name}`, `${base}/session`, {
     method: "POST",
     headers: buildServerHeaders(srv, true),
     signal: AbortSignal.timeout(15000),
@@ -1601,7 +1632,6 @@ export async function createAndPromptOpenCodeSession(opts: {
       ...(modelRef ? { model: modelRef } : {}),
     }),
   });
-  if (!createRes.ok) throw new Error(`Create session on ${srv.name} failed: ${createRes.status}`);
   const created = (await createRes.json()) as { data: { id: string } };
   const sessionID = created.data.id;
   opts.onSessionCreated?.(sessionID);
@@ -1788,7 +1818,7 @@ export async function sendOpenCodePrompt(
   // 1. Admit the steer prompt (with any matched skill attachments) to the session inbox first
   if (!dispatched) {
     const matchedSkills = Array.from(skillIdSet).map((id) => ({ id }));
-    const res = await fetch(`${base}/session/${sessionID}/prompt`, {
+    await dispatchRequest(`Prompt on ${srv.name}`, `${base}/session/${sessionID}/prompt`, {
       method: "POST",
       headers: buildServerHeaders(srv, true),
       body: JSON.stringify({
@@ -1798,7 +1828,6 @@ export async function sendOpenCodePrompt(
         delivery: "steer",
       }),
     });
-    if (!res.ok) throw new Error(`Prompt on ${srv.name} failed: ${res.status}`);
   }
 
   // 2. If the session was blocked on a pending question form, cancel the form so the agent unblocks and processes the steer

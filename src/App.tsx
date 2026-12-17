@@ -34,6 +34,8 @@ import {
   loadOpenCodeConfig,
   loadTaskDraft,
   mergeRepos,
+  OpenCodeConnectionError,
+  OpenCodeHttpError,
   parseTaskDescription,
   partitionReposByFavorite,
   pathToRepoLabel,
@@ -1549,6 +1551,7 @@ export default function App() {
 
   // Send prompt to OpenCode session on the task's assigned server (creates session if none linked yet).
   // If that server is offline (e.g. on mobile), queues the task in Todoist (`srv=<id> queue=1`).
+  const [failedRuns, setFailedRuns] = useState<Map<string, string>>(new Map());
   const handToAgent = useCallback(
     async (
       t: Task,
@@ -1559,7 +1562,6 @@ export default function App() {
       noteOverride?: string,
       keepSection = false,
       files?: OpenCodeFileAttachment[],
-      manualRetry = false,
     ) => {
       const resolvedId = tmpIdMapRef.current.get(t.id) ?? t.id;
       if (resolvedId.startsWith("tmp-")) {
@@ -1605,6 +1607,13 @@ export default function App() {
             discoveredNodeDefault ||
             "");
 
+      setFailedRuns((prev) => {
+        if (!prev.has(currentTask.id)) return prev;
+        const next = new Map(prev);
+        next.delete(currentTask.id);
+        return next;
+      });
+      let createdOptimistically = false;
       let sid = latestSid;
       try {
         if (!sid) {
@@ -1624,6 +1633,7 @@ export default function App() {
             serverId,
             modelKey: modelKey || undefined,
             onSessionCreated: (createdSid) => {
+              createdOptimistically = true;
               inFlightSessionByTaskRef.current.set(currentTask.id, { sid: createdSid, serverId });
               if (abortedDispatchRef.current.has(currentTask.id) || abortedDispatchRef.current.has(t.id)) {
                 void interruptOpenCodeSession(createdSid, serverId).catch(() => {});
@@ -1672,8 +1682,7 @@ export default function App() {
               directory: existingLive?.directory || resolveRepoDir(repoLabel, serverId, ocProjectsByServer[serverId] ?? []),
             });
           } catch (promptErr) {
-            const errStr = String(promptErr);
-            if (errStr.includes("404") || errStr.includes("not found") || !existingLive) {
+            if (promptErr instanceof OpenCodeHttpError && promptErr.status === 404) {
               const sessionTitle =
                 jiraKey && !currentTask.content.toUpperCase().includes(jiraKey)
                   ? `[${jiraKey}] ${currentTask.content}`
@@ -1700,7 +1709,8 @@ export default function App() {
           repo: repoLabel || undefined,
           model: modelKey || undefined,
         });
-      } catch {
+      } catch (error) {
+        const queued = error instanceof OpenCodeConnectionError;
         const nextDesc = formatTaskDescription({
           note: effectiveNote,
           prompt: customPrompt?.trim() ? customPrompt.trim() : meta.prompt,
@@ -1708,16 +1718,20 @@ export default function App() {
           server: serverId,
           model: modelKey || undefined,
           sessions: meta.sessions,
-          queued: !manualRetry,
+          queued,
           jira: jiraKey || undefined,
         });
-        if (manualRetry || nextDesc !== (currentTask.description ?? "")) {
+        if (createdOptimistically || nextDesc !== (currentTask.description ?? "")) {
           await updateTask(currentTask.id, { description: nextDesc }).catch(() => {});
         }
-        if (!manualRetry && !meta.queued) {
-          showToast(`"${serverId}" offline — queued in Todoist`);
+        if (queued) {
+          if (!meta.queued) showToast(`Connection to ${serverId} failed — queued for retry`);
+        } else {
+          const message = error instanceof Error ? error.message : String(error);
+          setFailedRuns((prev) => new Map(prev).set(currentTask.id, message));
+          showToast(`Run failed: ${message}`);
         }
-        throw new Error(`Server ${serverId} unreachable`);
+        throw error;
       }
 
       const freshId = tmpIdMapRef.current.get(t.id) ?? resolvedId;
@@ -1887,20 +1901,20 @@ export default function App() {
   }, []);
 
   const launchingQueueRef = useRef<Set<string>>(new Set());
-  const [failedRuns, setFailedRuns] = useState<Set<string>>(new Set());
-  const launchSavedTask = async (task: Task) => {
+  const dispatchTask = async (...args: Parameters<typeof handToAgent>) => {
+    const [task] = args;
     if (launchingQueueRef.current.has(task.id)) return;
     launchingQueueRef.current.add(task.id);
-    setFailedRuns((prev) => new Set([...prev].filter((id) => id !== task.id)));
     try {
-      await handToAgent(task, undefined, undefined, undefined, undefined, undefined, true, undefined, true);
+      await handToAgent(...args);
     } catch {
-      setFailedRuns((prev) => new Set(prev).add(task.id));
-      showToast("Task saved · Run failed");
+      // handToAgent reports the error and persists the task's retry state.
     } finally {
       launchingQueueRef.current.delete(task.id);
     }
   };
+  const launchSavedTask = (task: Task) =>
+    dispatchTask(task, undefined, undefined, undefined, undefined, undefined, true);
   const queueFailCooldownRef = useRef<Map<string, number>>(new Map());
   const queueRetryTimerRef = useRef<number | null>(null);
   const autoPilotFailedRef = useRef<Set<string>>(new Set());
@@ -1918,7 +1932,10 @@ export default function App() {
       const now = Date.now();
       let earliestRetryMs = Infinity;
       for (const t of list) {
-        if (launchingQueueRef.current.has(t.id)) continue;
+        if (launchingQueueRef.current.has(t.id)) {
+          earliestRetryMs = Math.min(earliestRetryMs, 60_000);
+          continue;
+        }
         const meta = parseTaskDescription(t.description);
         const srv = resolveServer(meta.server || ocConfig.defaultServerId, ocConfig);
         if (!ocServerOnlineById[srv.id]) continue;
@@ -1932,7 +1949,8 @@ export default function App() {
         try {
           await handToAgent(t, undefined, srv.id, undefined, undefined, undefined, true);
           queueFailCooldownRef.current.delete(t.id);
-        } catch {
+        } catch (error) {
+          if (!(error instanceof OpenCodeConnectionError)) continue;
           queueFailCooldownRef.current.set(t.id, Date.now());
           earliestRetryMs = Math.min(earliestRetryMs, 60_000);
         } finally {
@@ -2671,7 +2689,7 @@ export default function App() {
             humanSecBy={humanSecBy}
             agentSecBy={agentSecBy}
             onToggle={toggleRow}
-            onHandToAgent={handToAgent}
+            onHandToAgent={dispatchTask}
             onApprove={approvePermission}
             onAnswerForm={answerFormOption}
             onInterrupt={stopTaskSession}
@@ -2746,7 +2764,7 @@ export default function App() {
             humanSecBy={humanSecBy}
             agentSecBy={agentSecBy}
             onToggle={toggleRow}
-            onHandToAgent={handToAgent}
+            onHandToAgent={dispatchTask}
             onApprove={approvePermission}
             onAnswerForm={answerFormOption}
             onInterrupt={stopTaskSession}
@@ -3728,7 +3746,7 @@ function FocusView({
   onDemote?: (t: Task) => void;
   onMoveProject?: (t: Task, projectId: string) => void;
   projects?: Project[];
-  failedRuns: Set<string>;
+  failedRuns: Map<string, string>;
   onRetryRun: (task: Task) => void;
   onAdd: (raw: string, fallbackSection?: string, extra?: AddExtra) => Promise<string | undefined>;
   onUpdate: (id: string, fields: { content?: string; description?: string }) => Promise<void>;
@@ -4268,9 +4286,7 @@ function FocusView({
                 <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-400 animate-pulse" />
                 <span className="truncate">
                   {ocConnected
-                    ? autoRunQueued
-                      ? `Launching ${queuedTasks.length} queued…`
-                      : `${queuedTasks.length} queued`
+                    ? `${queuedTasks.length} queued`
                     : isAuthRequired
                       ? `${queuedTasks.length} queued (auth req)`
                       : `${queuedTasks.length} queued offline`}
@@ -4580,7 +4596,7 @@ function FocusView({
             <div className="flex-1 min-h-0 flex flex-col md:h-full">
               {failedRuns.has(selectedTask.id) && (
                 <div role="status" className="mb-2 flex items-center justify-between rounded border border-amber-800 px-3 py-2 text-sm">
-                  Run failed
+                  Run failed: {failedRuns.get(selectedTask.id)}
                   <button className="underline" onClick={() => onRetryRun(selectedTask)}>Retry</button>
                 </div>
               )}
@@ -7384,7 +7400,12 @@ function RowEditor({
   const serverModels = ocModelsByServer[server] ?? [];
   const defaultModelObj = serverModels.find((m) => m.isDefault);
   const effectiveDefaultModel = activeSrvObj?.defaultModel || defaultModel || defaultModelObj?.key || "";
-  const isTargetServerOnline = ocServerOnlineById[server] ?? ocConnected;
+  const isTargetServerOnline = ocServerOnlineById[server] ?? false;
+  const queuedMessage = t.id.startsWith("tmp-")
+    ? "Waiting for Todoist sync before launch"
+    : isTargetServerOnline
+      ? `Queued in Todoist — ${server} is online`
+      : `Queued in Todoist — waiting for ${server} to connect`;
   const targetLabel = repo ? `${server}/${shortRepo(repo)}` : server;
 
   // Slash (`/`) commands, skills & tools autocomplete state
@@ -7987,8 +8008,6 @@ function RowEditor({
 
   const submitToAgent = async () => {
     clearTimeout(debRef.current);
-    setQueued(false);
-    metaLive.current = { ...metaLive.current, queued: false };
     if (!server) {
       if (onStartCountdown) onStartCountdown();
       return;
@@ -8752,7 +8771,7 @@ function RowEditor({
                     <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-zinc-950/90 px-3.5 py-2 text-[12px]">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="text-amber-300">
-                          ⏳ Queued in Todoist — will start when {server || targetLabel} connects
+                          ⏳ {queuedMessage}
                         </span>
                         {!isTargetServerOnline &&
                           ocVerifyById?.[server]?.error?.includes("401") &&
@@ -8777,7 +8796,7 @@ function RowEditor({
                             ↓ Backlog
                           </button>
                         )}
-                        {isTargetServerOnline && (
+                        {isTargetServerOnline && !t.id.startsWith("tmp-") && (
                           <button
                             type="button"
                             onClick={submitToAgent}
@@ -9450,7 +9469,7 @@ function RowEditor({
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-amber-500/30 bg-zinc-950 px-3 py-1.5 text-[12px]">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-amber-300">
-                      ⏳ Queued in Todoist — will start when {server || targetLabel} connects
+                      ⏳ {queuedMessage}
                     </span>
                     {!isTargetServerOnline &&
                       ocVerifyById?.[server]?.error?.includes("401") &&
@@ -9475,7 +9494,7 @@ function RowEditor({
                         ↓ Backlog
                       </button>
                     )}
-                    {isTargetServerOnline && (
+                    {isTargetServerOnline && !t.id.startsWith("tmp-") && (
                       <button
                         type="button"
                         onClick={submitToAgent}
