@@ -171,7 +171,7 @@ async function api(
   path: string,
   method = "GET",
   body?: object,
-  opts?: { noRefresh?: boolean; requestId?: string },
+  opts?: { noRefresh?: boolean },
 ) {
   const cleanPassed = token.trim();
   const call = (t: string) =>
@@ -179,7 +179,6 @@ async function api(
       method,
       headers: {
         Authorization: `Bearer ${t}`,
-        ...(opts?.requestId ? { "X-Request-Id": opts.requestId } : {}),
         ...(body ? { "Content-Type": "application/json" } : {}),
       },
       body: body ? JSON.stringify(body) : undefined,
@@ -208,7 +207,7 @@ let lastWriteAt = 0; // grace window covers Todoist read-after-write lag
 async function mutate(token: string, m: Mutation, offlineBody?: object) {
   pendingWrites++;
   try {
-    return await api(token, m.path, m.method, m.body, { requestId: m.localId });
+    return await api(token, m.path, m.method, m.body);
   } catch (e) {
     if (e instanceof TypeError) {
       const q = load<Mutation[]>("tb_queue", []);
@@ -232,7 +231,7 @@ async function flushQueue(token: string, onCreated: (id: string, task: Task) => 
   try {
     for (const m of batch) {
       try {
-        const result = await api(token, m.path, m.method, m.body, { requestId: m.localId });
+        const result = await api(token, m.path, m.method, m.body);
         if (m.localId && result?.id) onCreated(m.localId, result);
       } catch {
         failed.push(m);
