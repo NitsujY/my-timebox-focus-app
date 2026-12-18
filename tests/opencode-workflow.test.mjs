@@ -3,7 +3,7 @@ import test from 'node:test';
 import {
   createAndPromptOpenCodeSession, fetchOpenCodeSessionSummary, fetchOpenCodeSnapshot,
   OpenCodeConnectionError, OpenCodeHttpError, formAnswer, interruptOpenCodeSession, replyOpenCodeForm, replyOpenCodePermission,
-  sendOpenCodePrompt, switchOpenCodeSessionModel,
+  sendOpenCodePrompt, switchOpenCodeSessionModel, transitionJiraIssueStatus,
 } from '../src/opencode.ts';
 
 test('linked project question survives idle state and replies with typed values', async (t) => {
@@ -167,4 +167,32 @@ test('an unreachable server is probed without fetching its models or projects', 
   assert.equal((await fetchOpenCodeSnapshot()).connected, false);
   assert.ok(paths.length > 0);
   assert.ok(paths.every((path) => path.endsWith('/session')));
+});
+
+
+test('transitionJiraIssueStatus dispatches MCP helper session and parses JSON result', async (t) => {
+  const deleted = [];
+  t.mock.method(globalThis, 'fetch', async (url, opts) => {
+    const path = new URL(url, 'http://localhost').pathname;
+    if (opts?.method === 'DELETE') {
+      deleted.push(path);
+      return new Response(null, { status: 204 });
+    }
+    if (opts?.method === 'POST') {
+      return Response.json({ data: { id: 'ses_jira_tr' } });
+    }
+    if (path.endsWith('/message')) {
+      return Response.json({
+        data: [{ type: 'assistant', content: [{ type: 'text', text: '{"ok": true, "status": "In Review"}' }] }],
+      });
+    }
+    return Response.json({ data: [] });
+  });
+
+  const res = await transitionJiraIssueStatus({
+    jiraKey: 'epic-42',
+    targetStatuses: ['In Review', 'Done'],
+  });
+  assert.deepEqual(res, { ok: true, status: 'In Review', skipped: undefined, error: undefined });
+  assert.ok(deleted.some((d) => d.endsWith('/session/ses_jira_tr')));
 });
