@@ -51,7 +51,9 @@ import {
   shortModelLabel,
   suggestBacklogTasks,
   switchOpenCodeSessionModel,
+  saveCachedJiraIssues,
   syncSessionToJiraIssue,
+  transitionJiraIssueStatus,
   verifyAllOpenCodeServers,
   verifyServerConnection,
   type BacklogSignal,
@@ -458,6 +460,9 @@ export default function App() {
     loadCachedJiraIssues(),
   );
   const jiraAutoFetchedRef = useRef(false);
+  const inFlightDispatchSessionIdsRef = useRef<Set<string>>(new Set());
+  const jiraTransitionStageRef = useRef<Map<string, "in_progress" | "in_review" | "done">>(new Map());
+  const prevOcStatusByIdRef = useRef<Map<string, OpenCodeLiveSession["status"]>>(new Map());
 
   // Poll configured OpenCode servers every 3s + listen to SSE `/event` on default server
   const pollNumber = useRef(0);
@@ -482,12 +487,22 @@ export default function App() {
         const merged: OpenCodeLiveSession[] = [];
         const seenIds = new Set<string>();
         for (const sess of snap.sessions) {
-          merged.push(sess);
+          const isInFlight = inFlightDispatchSessionIdsRef.current.has(sess.id);
+          if (isInFlight && sess.status !== "running" && !sess.form && !sess.permission) {
+            merged.push({ ...sess, status: "running" });
+          } else {
+            merged.push(sess);
+          }
           seenIds.add(sess.id);
         }
-        // Preserve previous sessions for enabled servers that transiently failed this poll
+        // Preserve previous sessions for enabled servers that transiently failed this poll,
+        // or newly created sessions whose prompt dispatch is still in flight.
         for (const sess of prev) {
-          if (snap.serverOnlineById[sess.serverId] === false && !seenIds.has(sess.id)) {
+          if (
+            !seenIds.has(sess.id) &&
+            (snap.serverOnlineById[sess.serverId] === false ||
+              inFlightDispatchSessionIdsRef.current.has(sess.id))
+          ) {
             merged.push(sess);
             seenIds.add(sess.id);
           }
@@ -501,6 +516,9 @@ export default function App() {
               prevSess.title !== sess.title ||
               prevSess.status !== sess.status ||
               prevSess.modelKey !== sess.modelKey ||
+              prevSess.updatedAt !== sess.updatedAt ||
+              prevSess.idleAt !== sess.idleAt ||
+              prevSess.busyAt !== sess.busyAt ||
               prevSess.form?.id !== sess.form?.id ||
               prevSess.permission?.id !== sess.permission?.id
             );
@@ -1392,7 +1410,11 @@ export default function App() {
         const queuedDescription = formatTaskDescription({ ...taskMeta, queued: true });
         setTasks((prev) => prev.map((task) => task.id === id ? { ...task, description: queuedDescription } : task));
       }
-      if (created && online) void launchSavedTask(created);
+      if (created && online) {
+        const inFocusOrBuffer =
+          created.section_id === roles.focus || (roles.buffer && created.section_id === roles.buffer);
+        void (inFocusOrBuffer ? launchSavedTask(created) : dispatchTask(created));
+      }
       else showToast(created ? `Queued for ${serverId}` : "Saved locally · Run pending sync");
     } else if (!created) showToast("Saved locally · Pending sync");
     return id;
@@ -1486,6 +1508,11 @@ export default function App() {
 
   const completeTask = async (t: Task) => {
     clearTaskDraft(t.id);
+    const meta = parseTaskDescription(t.description);
+    const jiraKey = (meta.jira || extractJiraKey(t.content) || "").toUpperCase();
+    if (jiraKey) {
+      void triggerJiraTransition(jiraKey, "done", meta.server || ocConfig.defaultServerId);
+    }
     if (prefs.completeAction === "done" && roles.done) {
       await moveTo(t, roles.done);
     } else {
@@ -1546,6 +1573,87 @@ export default function App() {
   };
 
   const abortedDispatchRef = useRef<Set<string>>(new Set());
+  const updateLocalJiraIssueStatus = useCallback(
+    (jiraKey: string, nextStatus: string, removeIfDone = false) => {
+      const cleanKey = jiraKey.trim().toUpperCase();
+      if (!cleanKey) return;
+      setJiraData((prev) => {
+        if (!prev) return prev;
+        const nextIssues = removeIfDone
+          ? prev.issues.filter((iss) => iss.key.toUpperCase() !== cleanKey)
+          : prev.issues.map((iss) =>
+              iss.key.toUpperCase() === cleanKey ? { ...iss, status: nextStatus } : iss,
+            );
+        const next: JiraPullResult = { ...prev, issues: nextIssues };
+        saveCachedJiraIssues(next);
+        return next;
+      });
+    },
+    [],
+  );
+
+  const triggerJiraTransition = useCallback(
+    async (
+      jiraKey: string,
+      stage: "in_progress" | "in_review" | "done",
+      serverId?: string,
+    ) => {
+      const cleanKey = jiraKey.trim().toUpperCase();
+      if (!cleanKey) return;
+      const currentStage = jiraTransitionStageRef.current.get(cleanKey);
+      if (stage === "in_progress" && currentStage) return;
+      if (stage === "in_review" && (currentStage === "in_review" || currentStage === "done")) return;
+      if (stage === "done" && currentStage === "done") return;
+
+      jiraTransitionStageRef.current.set(cleanKey, stage);
+      const targetStatuses =
+        stage === "in_progress"
+          ? ["In Progress", "In-Progress", "Working", "Doing"]
+          : stage === "in_review"
+            ? ["In Review", "In-Review", "Review", "Code Review", "Ready for Review"]
+            : ["Done", "Completed", "Closed", "Resolved"];
+
+      const res = await transitionJiraIssueStatus({
+        jiraKey: cleanKey,
+        targetStatuses,
+        serverId: serverId || ocConfig.defaultServerId,
+      });
+      if (res.ok) {
+        if (res.status) {
+          updateLocalJiraIssueStatus(cleanKey, res.status, stage === "done");
+          if (!res.skipped && stage !== "in_progress") {
+            showToast(`Jira ${cleanKey} → ${res.status}`);
+          }
+        }
+      } else if (jiraTransitionStageRef.current.get(cleanKey) === stage) {
+        jiraTransitionStageRef.current.delete(cleanKey);
+      }
+    },
+    [ocConfig.defaultServerId, showToast, updateLocalJiraIssueStatus],
+  );
+
+  useEffect(() => {
+    const prevMap = prevOcStatusByIdRef.current;
+    const nextMap = new Map<string, OpenCodeLiveSession["status"]>();
+    for (const s of ocSessions) {
+      nextMap.set(s.id, s.status);
+      const prevStatus = prevMap.get(s.id);
+      if (prevStatus === "running" && (s.status === "ready" || s.status === "idle")) {
+        const linkedTask = tasksRef.current.find((t) =>
+          parseTaskDescription(t.description).sessions.includes(s.id),
+        );
+        if (linkedTask) {
+          const meta = parseTaskDescription(linkedTask.description);
+          const jiraKey = (meta.jira || extractJiraKey(linkedTask.content) || "").toUpperCase();
+          if (jiraKey) {
+            void triggerJiraTransition(jiraKey, "in_review", s.serverId);
+          }
+        }
+      }
+    }
+    prevOcStatusByIdRef.current = nextMap;
+  }, [ocSessions, triggerJiraTransition]);
+
   const inFlightSessionByTaskRef = useRef<Map<string, { sid: string; serverId: string }>>(new Map());
 
   // Send prompt to OpenCode session on the task's assigned server (creates session if none linked yet).
@@ -1624,15 +1732,17 @@ export default function App() {
             jiraKey && !rawPromptText.toUpperCase().includes(jiraKey)
               ? `[Jira: ${jiraKey}] ${rawPromptText}`
               : rawPromptText;
+          const targetDir = resolveRepoDir(repoLabel, serverId, ocProjectsByServer[serverId] ?? []);
           sid = await createAndPromptOpenCodeSession({
             title: currentTask.content === deriveTitleFromPrompt(rawPromptText) ? undefined : sessionTitle,
-            directory: resolveRepoDir(repoLabel, serverId, ocProjectsByServer[serverId] ?? []),
+            directory: targetDir,
             promptText: initialPromptText,
             files,
             serverId,
             modelKey: modelKey || undefined,
             onSessionCreated: (createdSid) => {
               createdOptimistically = true;
+              inFlightDispatchSessionIdsRef.current.add(createdSid);
               inFlightSessionByTaskRef.current.set(currentTask.id, { sid: createdSid, serverId });
               if (abortedDispatchRef.current.has(currentTask.id) || abortedDispatchRef.current.has(t.id)) {
                 void interruptOpenCodeSession(createdSid, serverId).catch(() => {});
@@ -1655,6 +1765,22 @@ export default function App() {
                     : x,
                 ),
               );
+              const optimisticSession: OpenCodeLiveSession = {
+                id: createdSid,
+                title: sessionTitle || currentTask.content,
+                directory: targetDir,
+                repoShort: repoLabel || dirToShortRepo(targetDir, ocProjectsByServer[serverId] ?? []),
+                serverId,
+                serverName: targetSrv.name,
+                modelKey: modelKey || undefined,
+                status: "running",
+                updatedAt: Date.now(),
+                busyAt: Date.now(),
+              };
+              setOcSessions((prev) => [
+                optimisticSession,
+                ...prev.filter((s) => s.id !== createdSid),
+              ]);
               if (jiraKey) {
                 void syncSessionToJiraIssue({
                   jiraKey,
@@ -1663,6 +1789,7 @@ export default function App() {
                   serverId,
                   repo: repoLabel,
                 });
+                void triggerJiraTransition(jiraKey, "in_progress", serverId);
               }
               invalidateSessionSummary(createdSid);
             },
@@ -1672,7 +1799,25 @@ export default function App() {
             await switchOpenCodeSessionModel(sid, modelOverride, serverId).catch(() => {});
           }
           invalidateSessionSummary(sid);
+          inFlightDispatchSessionIdsRef.current.add(sid);
           inFlightSessionByTaskRef.current.set(currentTask.id, { sid, serverId });
+          setOcSessions((prev) =>
+            prev.map((s) =>
+              s.id === sid
+                ? {
+                    ...s,
+                    status: "running",
+                    form: undefined,
+                    permission: undefined,
+                    busyAt: Date.now(),
+                    updatedAt: Date.now(),
+                  }
+                : s,
+            ),
+          );
+          if (jiraKey) {
+            void triggerJiraTransition(jiraKey, "in_progress", serverId);
+          }
           try {
             await sendOpenCodePrompt(sid, rawPromptText, serverId, {
               pendingFormId: existingLive?.form?.id,
@@ -1731,6 +1876,13 @@ export default function App() {
           showToast(`Run failed: ${message}`);
         }
         throw error;
+      } finally {
+        if (sid) inFlightDispatchSessionIdsRef.current.delete(sid);
+        const inflight = inFlightSessionByTaskRef.current.get(currentTask.id);
+        if (inflight) {
+          inFlightDispatchSessionIdsRef.current.delete(inflight.sid);
+          inFlightSessionByTaskRef.current.delete(currentTask.id);
+        }
       }
 
       const freshId = tmpIdMapRef.current.get(t.id) ?? resolvedId;
@@ -1970,7 +2122,7 @@ export default function App() {
   runQueuedTasksRef.current = runQueuedTasks;
 
   const queuedKey = useMemo(
-    () => queuedForAgentTasks.map((t) => t.id).sort().join(","),
+    () => queuedForAgentTasks.map((t) => `${t.id}:${t.description ?? ""}`).sort().join(","),
     [queuedForAgentTasks],
   );
 
@@ -6334,12 +6486,17 @@ function TaskRow({
         setSummary((prev) => {
           if (!prev) return res;
           // Guard against redundant re-renders when data has not changed
+          const prevLast = prev.turns[prev.turns.length - 1];
+          const resLast = res.turns[res.turns.length - 1];
           if (
             prev.lastAssistantText === res.lastAssistantText &&
             prev.lastToolCall === res.lastToolCall &&
             prev.turns.length === res.turns.length &&
             prev.filesChanged.length === res.filesChanged.length &&
-            prev.recentTools.length === res.recentTools.length
+            prev.recentTools.length === res.recentTools.length &&
+            prevLast?.text === resLast?.text &&
+            prevLast?.isStreaming === resLast?.isStreaming &&
+            (prevLast?.steps?.length ?? 0) === (resLast?.steps?.length ?? 0)
           ) {
             return prev;
           }
@@ -6347,7 +6504,7 @@ function TaskRow({
         });
       });
     };
-    loadSummary(lastSteerAt > 0);
+    loadSummary(true);
     const recentlySteered = lastSteerAt > 0 && Date.now() - lastSteerAt < 20_000;
     // Only poll when the session is actively running or recently steered — idle sessions do not poll
     const shouldPoll = liveSession?.status === "running" || recentlySteered;
