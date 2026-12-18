@@ -1,3 +1,7 @@
+import type { FormInfo, PermissionRequest, SessionMessageAssistant } from "@opencode/client";
+import { clientForEndpoint, OpenCodeHttpError, rethrowClientError, unwrapClientError } from "./openCodeClient.ts";
+export { OpenCodeConnectionError, OpenCodeHttpError } from "./openCodeClient.ts";
+
 export type TriageState =
   | "needs_you" // Agent asked a question / form option, OR finished turn and is waiting for your steer
   | "working" // OpenCode agent is actively generating / running tools
@@ -127,46 +131,6 @@ const OC_CFG_KEY = "tb_oc_config";
 
 export function loadOpenCodeConfig(): OpenCodeConfig {
   try {
-    if (typeof window !== "undefined") {
-      const params = new URLSearchParams(window.location.search);
-      const urlPass = params.get("oc_pass") || params.get("oc_password");
-      const urlEndpoint = params.get("oc_endpoint");
-      if (urlPass || urlEndpoint) {
-        const rawExisting = localStorage.getItem(OC_CFG_KEY);
-        const parsedExisting = rawExisting
-          ? (JSON.parse(rawExisting) as Partial<OpenCodeConfig>)
-          : {};
-        const list =
-          Array.isArray(parsedExisting.servers) && parsedExisting.servers.length > 0
-            ? parsedExisting.servers
-            : DEFAULT_SERVERS.map((s) => ({ ...s }));
-        const localSrv = list.find((s) => s.id === "local") ?? list[0];
-        if (localSrv) {
-          if (urlPass) localSrv.password = urlPass.trim();
-          if (urlEndpoint) localSrv.endpoint = urlEndpoint.trim();
-        }
-        saveOpenCodeConfig({
-          endpoint: localSrv?.endpoint ?? "",
-          password: localSrv?.password ?? "",
-          autoRunQueued: parsedExisting.autoRunQueued ?? true,
-          defaultServerId: parsedExisting.defaultServerId ?? "local",
-          defaultModel: parsedExisting.defaultModel ?? "",
-          favoriteModels: Array.isArray(parsedExisting.favoriteModels)
-            ? parsedExisting.favoriteModels.filter((x): x is string => typeof x === "string")
-            : [],
-          favoriteProjects: Array.isArray(parsedExisting.favoriteProjects)
-            ? parsedExisting.favoriteProjects.filter((x): x is string => typeof x === "string")
-            : [],
-          servers: list,
-        });
-        params.delete("oc_pass");
-        params.delete("oc_password");
-        params.delete("oc_endpoint");
-        const nextQuery = params.toString();
-        const cleanUrl = `${window.location.pathname}${nextQuery ? `?${nextQuery}` : ""}${window.location.hash}`;
-        window.history.replaceState({}, "", cleanUrl);
-      }
-    }
     const raw = localStorage.getItem(OC_CFG_KEY);
     if (!raw) return { ...DEFAULT_OC_CONFIG, servers: [...DEFAULT_SERVERS] };
     const parsed = JSON.parse(raw) as Partial<OpenCodeConfig>;
@@ -282,17 +246,14 @@ export function isHomelabEndpoint(url: string): boolean {
 
 export function resolveOpenCodeBase(rawEndpoint?: string): string {
   const clean = (rawEndpoint ?? loadOpenCodeConfig().endpoint).trim().replace(/\/+$/, "");
-  if (!clean) {
-    // On static HTTPS hosts (e.g. GitHub Pages), default empty local endpoint to the standard macOS/Linux OpenCode daemon port
-    if (
-      typeof window !== "undefined" &&
-      window.location.protocol === "https:" &&
-      window.location.hostname !== "localhost" &&
-      window.location.hostname !== "127.0.0.1"
-    ) {
-      return "http://127.0.0.1:49374/api";
-    }
-    return "/opencode-api";
+  const staticHttps = typeof window !== "undefined" && window.location.protocol === "https:" &&
+    !["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname);
+  // Existing Vite settings can follow a user to a static build, which has no bridge.
+  if (!clean || clean === "/opencode-api") {
+    return staticHttps ? "http://127.0.0.1:49374/api" : "/opencode-api";
+  }
+  if (staticHttps && clean === "/opencode-homelab-api") {
+    return "https://opencode-homelab.taila12039.ts.net/api";
   }
 
   // Route Homelab LAN HTTP endpoints via local Vite bridge (when available) or Tailscale HTTPS (when on https:)
@@ -304,9 +265,6 @@ export function resolveOpenCodeBase(rawEndpoint?: string): string {
       return "/opencode-homelab-api";
     }
     if (window.location.protocol === "https:") {
-      if (autoDiscoveredLocal?.homelabBridgeEndpoint) {
-        return autoDiscoveredLocal.homelabBridgeEndpoint;
-      }
       return "https://opencode-homelab.taila12039.ts.net/api";
     }
   }
@@ -333,123 +291,8 @@ export function resolveOpenCodeBase(rawEndpoint?: string): string {
   return clean;
 }
 
-export type LocalBridgeHealth = {
-  ok: boolean;
-  upstream?: string | null;
-  apiEndpoint?: string | null;
-  bridgeEndpoint?: string | null;
-  password?: string | null;
-  cors?: string | string[] | null;
-  homelab?: {
-    upstream?: string | null;
-    apiEndpoint?: string | null;
-    bridgeEndpoint?: string | null;
-    tailscaleEndpoint?: string | null;
-    password?: string | null;
-  } | null;
-};
-
-let autoDiscoveredLocal: {
-  endpoint?: string;
-  password?: string;
-  homelabPassword?: string;
-  homelabBridgeEndpoint?: string;
-  checkedAt: number;
-} | null = null;
-
-let discoverLocalBridgeInFlight: Promise<LocalBridgeHealth | null> | null = null;
-
-export async function discoverLocalBridge(force = false): Promise<LocalBridgeHealth | null> {
-  if (typeof window === "undefined") return null;
-  if (!force && autoDiscoveredLocal && Date.now() - autoDiscoveredLocal.checkedAt < 15_000) {
-    return null;
-  }
-  if (!force && discoverLocalBridgeInFlight) return discoverLocalBridgeInFlight;
-  const run = (async (): Promise<LocalBridgeHealth | null> => {
-  const isLocalHost =
-    window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1";
-  const candidates = isLocalHost
-    ? ["/opencode-api/health"]
-    : [
-        "http://localhost:5173/opencode-api/health",
-        "http://127.0.0.1:5173/opencode-api/health",
-      ];
-  for (const url of candidates) {
-    try {
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 1500);
-      const res = await fetch(url, { signal: ctrl.signal }).finally(() => clearTimeout(timer));
-      if (!res.ok) continue;
-      const data = (await res.json()) as LocalBridgeHealth;
-      if (data && (data.ok || data.homelab)) {
-        autoDiscoveredLocal = {
-          endpoint: data.apiEndpoint || "http://127.0.0.1:49374/api",
-          password: data.password || undefined,
-          homelabPassword: data.homelab?.password || undefined,
-          homelabBridgeEndpoint:
-            data.homelab?.bridgeEndpoint || "http://localhost:5173/opencode-homelab-api",
-          checkedAt: Date.now(),
-        };
-        const cfg = loadOpenCodeConfig();
-        let mutated = false;
-        if (data.password) {
-          const localSrv = cfg.servers.find((s) => s.id === "local");
-          if (localSrv && !localSrv.password?.trim()) {
-            localSrv.password = data.password;
-            if (cfg.defaultServerId === "local") cfg.password = data.password;
-            mutated = true;
-          }
-        }
-        if (data.homelab?.password) {
-          for (const srv of cfg.servers) {
-            if (
-              (srv.id === "homelab" || isHomelabEndpoint(srv.endpoint)) &&
-              !srv.password?.trim()
-            ) {
-              srv.password = data.homelab.password;
-              if (cfg.defaultServerId === srv.id) cfg.password = data.homelab.password;
-              mutated = true;
-            }
-          }
-        }
-        if (mutated) saveOpenCodeConfig(cfg);
-        return data;
-      }
-    } catch {
-      /* ignore */
-    }
-  }
-  autoDiscoveredLocal = { checkedAt: Date.now() };
-  return null;
-  })();
-  discoverLocalBridgeInFlight = run;
-  try {
-    return await run;
-  } finally {
-    if (discoverLocalBridgeInFlight === run) discoverLocalBridgeInFlight = null;
-  }
-}
-
-function buildServerHeaders(srv: OpenCodeServer, jsonBody = false): Record<string, string> {
-  const headers: Record<string, string> = {};
-  if (jsonBody) headers["Content-Type"] = "application/json";
-  const isHomelab = srv.id === "homelab" || isHomelabEndpoint(srv.endpoint);
-  const pwd =
-    srv.password?.trim() ||
-    (srv.id === "local"
-      ? autoDiscoveredLocal?.password?.trim()
-      : isHomelab
-        ? autoDiscoveredLocal?.homelabPassword?.trim()
-        : "");
-  if (pwd) {
-    headers["Authorization"] = `Basic ${btoa(`opencode:${pwd}`)}`;
-  }
-  return headers;
-}
-
-export function getOpenCodeEventUrl(serverId?: string): string {
-  const srv = resolveServer(serverId);
-  return `${resolveOpenCodeBase(srv.endpoint)}/event`;
+export function openCodeClient(srv: OpenCodeServer) {
+  return clientForEndpoint(srv.id, resolveOpenCodeBase(srv.endpoint), srv.password?.trim());
 }
 
 export type OpenCodeVerifyResult = {
@@ -467,36 +310,8 @@ export type OpenCodeVerifyResult = {
 export async function verifyServerConnection(
   srv: OpenCodeServer,
 ): Promise<OpenCodeVerifyResult> {
-  const isHomelab = srv.id === "homelab" || isHomelabEndpoint(srv.endpoint);
-  if (
-    (srv.id === "local" && !srv.password?.trim()) ||
-    (isHomelab &&
-      (!srv.password?.trim() ||
-        (typeof window !== "undefined" && window.location.protocol === "https:")))
-  ) {
-    await discoverLocalBridge();
-  }
   const base = resolveOpenCodeBase(srv.endpoint);
   const start = performance.now();
-
-  if (
-    typeof window !== "undefined" &&
-    window.location.protocol === "https:" &&
-    base.startsWith("/opencode-api")
-  ) {
-    return {
-      serverId: srv.id,
-      serverName: srv.name,
-      ok: false,
-      endpoint: base,
-      sessionCount: 0,
-      activeCount: 0,
-      latencyMs: 0,
-      error:
-        "Empty endpoint uses /opencode-api (Vite dev server only). On GitHub Pages, set Endpoint URL to http://127.0.0.1:49374/api (with password + CORS) or http://127.0.0.1:5173/opencode-api.",
-      checkedAt: Date.now(),
-    };
-  }
 
   if (
     typeof window !== "undefined" &&
@@ -519,56 +334,25 @@ export async function verifyServerConnection(
   }
 
   try {
-    const headers = buildServerHeaders(srv);
-    const [sesRes, actRes] = await Promise.all([
-      fetch(`${base}/session?limit=30&order=desc`, { headers }),
-      fetch(`${base}/session/active`, { headers }).catch(() => null),
+    const client = openCodeClient(srv);
+    const options = { signal: AbortSignal.timeout(8000) };
+    const [sessions, active] = await Promise.all([
+      client.session.list({ limit: 30, order: "desc" }, options),
+      client.session.active(options),
     ]);
     const latencyMs = Math.max(1, Math.round(performance.now() - start));
-
-    if (!sesRes.ok) {
-      let detail = `HTTP ${sesRes.status}`;
-      if (sesRes.status === 401) {
-        detail =
-          "HTTP 401 Unauthorized — click Edit and paste your OpenCode password from ~/.config/opencode/service.json";
-      } else {
-        try {
-          const errJson = (await sesRes.json()) as { error?: string };
-          if (errJson?.error) detail = `${detail} — ${errJson.error}`;
-        } catch {
-          /* ignore non-json */
-        }
-      }
-      return {
-        serverId: srv.id,
-        serverName: srv.name,
-        ok: false,
-        endpoint: base,
-        sessionCount: 0,
-        activeCount: 0,
-        latencyMs,
-        error: detail,
-        checkedAt: Date.now(),
-      };
-    }
-
-    const sesJson = (await sesRes.json()) as { data?: OpenCodeSessionInfo[] };
-    const actJson =
-      actRes && actRes.ok
-        ? ((await actRes.json()) as { data?: Record<string, { type: string }> })
-        : { data: {} };
-
     return {
       serverId: srv.id,
       serverName: srv.name,
       ok: true,
       endpoint: base,
-      sessionCount: (sesJson.data ?? []).length,
-      activeCount: Object.keys(actJson.data ?? {}).length,
+      sessionCount: sessions.data.length,
+      activeCount: Object.keys(active).length,
       latencyMs,
       checkedAt: Date.now(),
     };
-  } catch (e) {
+  } catch (error) {
+    const e = unwrapClientError(error);
     const latencyMs = Math.max(1, Math.round(performance.now() - start));
     return {
       serverId: srv.id,
@@ -578,12 +362,8 @@ export async function verifyServerConnection(
       sessionCount: 0,
       activeCount: 0,
       latencyMs,
-      error:
-        base.includes("127.0.0.1:49374") || base.includes("localhost:49374")
-          ? `Unreachable or blocked by CORS — run: opencode service set cors ${typeof window !== "undefined" ? window.location.origin : "https://tasktorun.online"} && opencode service start`
-          : e instanceof Error
-            ? `Unreachable (${e.message})`
-            : "Unreachable — check endpoint URL, Tailscale/LAN, or CORS",
+      error: e instanceof OpenCodeHttpError ? e.message :
+        `Cannot reach OpenCode. Check the endpoint, browser local network permission and OpenCode CORS for ${typeof window === "undefined" ? "the app origin" : window.location.origin}.`,
       checkedAt: Date.now(),
     };
   }
@@ -648,60 +428,17 @@ export function shortModelLabel(key?: string, options?: OpenCodeModelOption[]): 
   return slash !== -1 ? key.slice(slash + 1) : key;
 }
 
-export type OpenCodeSessionInfo = {
-  id: string;
-  title?: string;
-  agent?: string;
-  model?: OpenCodeModelRef;
-  cost?: number;
-  outcome?: string;
-  time: {
-    created: number;
-    updated: number;
-    busy?: number;
-    idle?: number;
-    viewed?: number;
-  };
-  location?: {
-    directory: string;
-  };
-};
-
-export type OpenCodeFormOption = {
-  value: string;
-  label: string;
-  description?: string;
-};
-
-export type OpenCodeFormField = {
-  key: string;
-  title?: string;
-  description?: string;
-  type: string;
-  custom?: boolean;
-  required?: boolean;
-  options?: OpenCodeFormOption[];
-  hidden?: boolean;
-  when?: { key: string; op: "eq" | "neq"; value: string | number | boolean }[];
-  default?: string | number | boolean | string[];
-  url?: string;
-};
-
-export type OpenCodeFormRequest = {
-  id: string;
-  sessionID: string;
-  title: string;
-  fields: OpenCodeFormField[];
-};
+export type OpenCodeFormRequest = FormInfo;
 
 export type FormDraft = Record<string, string | string[]>;
 
 export function visibleFormFields(form: OpenCodeFormRequest, draft: FormDraft) {
-  return form.fields.filter((field) => !field.hidden && field.when?.every((condition) => {
-    const value = draft[condition.key] ?? form.fields.find((f) => f.key === condition.key)?.default;
+  return form.fields.filter((field) => field.type === "external" || (!field.hidden && field.when?.every((condition) => {
+    const source = form.fields.find(f => f.key === condition.key);
+    const value = draft[condition.key] ?? (source && "default" in source ? source.default : undefined);
     const equal = value !== undefined && String(value) === String(condition.value);
     return condition.op === "eq" ? equal : !equal;
-  }) !== false);
+  }) !== false));
 }
 
 export function formAnswer(form: OpenCodeFormRequest, draft: FormDraft) {
@@ -725,13 +462,7 @@ export function formAnswer(form: OpenCodeFormRequest, draft: FormDraft) {
   return answer;
 }
 
-export type OpenCodePermissionRequest = {
-  id: string;
-  sessionID: string;
-  action: string;
-  resources: string[];
-  message?: string;
-};
+export type OpenCodePermissionRequest = PermissionRequest;
 
 export type OpenCodeLiveSession = {
   id: string;
@@ -1135,32 +866,17 @@ export function formatTaskDescription(meta: TaskMeta): string {
 
 const serverModelsCache = new Map<string, { fetchedAt: number; models: OpenCodeModelOption[] }>();
 
-async function fetchServerModels(srv: OpenCodeServer): Promise<OpenCodeModelOption[]> {
+async function fetchServerModels(srv: OpenCodeServer, signal: AbortSignal): Promise<OpenCodeModelOption[]> {
   const cached = serverModelsCache.get(srv.id);
   if (cached && Date.now() - cached.fetchedAt < 60_000) {
     return cached.models;
   }
-  const base = resolveOpenCodeBase(srv.endpoint);
-  const headers = buildServerHeaders(srv);
   try {
-    const [modRes, defRes] = await Promise.all([
-      fetch(`${base}/model`, { headers }),
-      fetch(`${base}/model/default`, { headers }).catch(() => null),
+    const client = openCodeClient(srv);
+    const [modJson, defJson] = await Promise.all([
+      client.model.list(undefined, { signal }),
+      client.model.default(undefined, { signal }).catch(() => null),
     ]);
-    if (!modRes.ok) return cached?.models ?? [];
-    const modJson = (await modRes.json()) as {
-      data?: Array<{
-        id: string;
-        providerID: string;
-        name: string;
-        type?: string;
-        enabled?: boolean;
-      }>;
-    };
-    const defJson =
-      defRes && defRes.ok
-        ? ((await defRes.json()) as { data?: { id?: string; providerID?: string } })
-        : null;
     const defKey =
       defJson?.data?.providerID && defJson?.data?.id
         ? `${defJson.data.providerID}/${defJson.data.id}`
@@ -1192,33 +908,19 @@ async function fetchServerModels(srv: OpenCodeServer): Promise<OpenCodeModelOpti
   }
 }
 
-export type OpenCodeProjectApiItem = {
-  id: string;
-  canonical: string;
-  vcs?: string;
-  time?: {
-    created?: number;
-    updated?: number;
-    active?: number;
-  };
-};
-
 const serverProjectsCache = new Map<string, { fetchedAt: number; projects: OpenCodeRepo[] }>();
 
 export async function fetchServerProjects(
   srv: OpenCodeServer,
   force = false,
+  signal?: AbortSignal,
 ): Promise<OpenCodeRepo[]> {
   const cached = serverProjectsCache.get(srv.id);
   if (!force && cached && Date.now() - cached.fetchedAt < 60_000) {
     return cached.projects;
   }
-  const base = resolveOpenCodeBase(srv.endpoint);
-  const headers = buildServerHeaders(srv);
   try {
-    const res = await fetch(`${base}/project`, { headers });
-    if (!res.ok) return cached?.projects ?? [];
-    const list = (await res.json()) as OpenCodeProjectApiItem[];
+    const list = await openCodeClient(srv).project.list(undefined, { signal });
     if (!Array.isArray(list)) return cached?.projects ?? [];
 
     const defaultWorkspace = srv.defaultDir?.trim() || DEFAULT_WORKSPACE_DIR;
@@ -1332,24 +1034,18 @@ export async function fetchSlashItemsForServer(
   if (!force && cached && Date.now() - cached.fetchedAt < 60_000) {
     return cached.items;
   }
-  const base = resolveOpenCodeBase(srv.endpoint);
-  const headers = buildServerHeaders(srv);
-  const dirQuery = directory?.trim()
-    ? `?location[directory]=${encodeURIComponent(directory.trim())}`
-    : "";
   try {
-    const [cmdRes, skillRes] = await Promise.all([
-      fetch(`${base}/command${dirQuery}`, { headers }).catch(() => null),
-      fetch(`${base}/skill${dirQuery}`, { headers }).catch(() => null),
+    const client = openCodeClient(srv);
+    const input = directory?.trim() ? { location: { directory: directory.trim() } } : undefined;
+    const [cmdJson, skillJson] = await Promise.all([
+      client.command.list(input).catch(() => null),
+      client.skill.list(input).catch(() => null),
     ]);
     const commands = new Set<string>();
     const skills = new Set<string>();
     const byId = new Map<string, OpenCodeSlashItem>();
 
-    if (cmdRes && cmdRes.ok) {
-      const cmdJson = (await cmdRes.json()) as {
-        data?: Array<{ name?: string; description?: string }>;
-      };
+    if (cmdJson) {
       for (const c of cmdJson.data ?? []) {
         const name = c?.name?.trim();
         if (!name) continue;
@@ -1363,10 +1059,7 @@ export async function fetchSlashItemsForServer(
       }
     }
 
-    if (skillRes && skillRes.ok) {
-      const skillJson = (await skillRes.json()) as {
-        data?: Array<{ id?: string; name?: string; description?: string }>;
-      };
+    if (skillJson) {
       for (const s of skillJson.data ?? []) {
         const id = (s?.id || s?.name || "").trim();
         if (!id) continue;
@@ -1425,34 +1118,25 @@ export function getOpenCodeWebUrl(sessionID?: string, srv?: OpenCodeServer): str
   return sessionID ? `${root}/session/${sessionID}` : root;
 }
 
-async function fetchSingleServerSnapshot(srv: OpenCodeServer, linkedSessions: Set<string>): Promise<{
+export async function fetchSingleServerSnapshot(
+  srv: OpenCodeServer,
+  linkedSessions: Set<string>,
+  previous: OpenCodeLiveSession[] = [],
+): Promise<{
   ok: boolean;
   sessions: OpenCodeLiveSession[];
   models: OpenCodeModelOption[];
   projects: OpenCodeRepo[];
 }> {
-  const isHomelab = srv.id === "homelab" || isHomelabEndpoint(srv.endpoint);
-  if (
-    (srv.id === "local" && !srv.password?.trim()) ||
-    (isHomelab &&
-      (!srv.password?.trim() ||
-        (typeof window !== "undefined" && window.location.protocol === "https:")))
-  ) {
-    await discoverLocalBridge();
-  }
-  const base = resolveOpenCodeBase(srv.endpoint);
-  const headers = buildServerHeaders(srv);
   try {
-    const sesRes = await fetch(`${base}/session?limit=30&order=desc`, { headers });
-    if (!sesRes.ok) throw new Error("Session list unavailable");
-    const [actRes, models, projects] = await Promise.all([
-      fetch(`${base}/session/active`, { headers }),
-      fetchServerModels(srv),
-      fetchServerProjects(srv),
+    const client = openCodeClient(srv);
+    const signal = AbortSignal.timeout(8000);
+    const sesJson = await client.session.list({ limit: 30, order: "desc" }, { signal });
+    const [activeMap, models, projects] = await Promise.all([
+      client.session.active({ signal }),
+      fetchServerModels(srv, signal),
+      fetchServerProjects(srv, false, signal),
     ]);
-    if (!actRes.ok) throw new Error("Incomplete session snapshot");
-    const sesJson = (await sesRes.json()) as { data: OpenCodeSessionInfo[] };
-    const { data: activeMap } = (await actRes.json()) as { data: Record<string, { type: string }> };
     const directories = new Set([""]);
     for (const session of sesJson.data) {
       if ((activeMap[session.id] || linkedSessions.has(session.id)) && session.location?.directory) {
@@ -1462,15 +1146,28 @@ async function fetchSingleServerSnapshot(srv: OpenCodeServer, linkedSessions: Se
     // Pending requests are location-scoped; the default location can miss a project's question.
     const formBySession = new Map<string, OpenCodeFormRequest>();
     const permBySession = new Map<string, OpenCodePermissionRequest>();
-    await Promise.all(Array.from(directories, async (directory) => {
-      const query = directory ? `?location[directory]=${encodeURIComponent(directory)}` : "";
-      const [forms, permissions] = await Promise.all([
-        fetch(`${base}/form${query}`, { headers }),
-        fetch(`${base}/permission/request${query}`, { headers }),
-      ]);
-      if (!forms.ok || !permissions.ok) throw new Error("Incomplete pending requests");
-      for (const f of (await forms.json()).data as OpenCodeFormRequest[]) formBySession.set(f.sessionID, f);
-      for (const p of (await permissions.json()).data as OpenCodePermissionRequest[]) permBySession.set(p.sessionID, p);
+    // One unavailable project must not freeze status updates for the whole server.
+    // Retain only the unanswered requests whose own endpoint couldn't be read.
+    async function readRequests<T extends { sessionID: string }>(
+      requests: Promise<{ data: T[] }>, directory: string, target: Map<string, T>,
+      prior: (s: OpenCodeLiveSession) => T | undefined,
+    ) {
+      try {
+        for (const request of (await requests).data) target.set(request.sessionID, request);
+      } catch {
+        for (const session of previous) {
+          if (session.serverId !== srv.id || session.directory !== directory || target.has(session.id)) continue;
+          const request = prior(session);
+          if (request) target.set(session.id, request);
+        }
+      }
+    }
+    await Promise.all(Array.from(directories).flatMap(directory => {
+      const input = directory ? { location: { directory } } : undefined;
+      return [
+        readRequests(client.form.list(input, { signal }), directory, formBySession, s => s.form),
+        readRequests(client.permission.request.list(input, { signal }), directory, permBySession, s => s.permission),
+      ];
     }));
 
     const list: OpenCodeLiveSession[] = (sesJson.data ?? []).map((s) => {
@@ -1589,36 +1286,6 @@ function toApiFileAttachments(files?: OpenCodeFileAttachment[]) {
   }));
 }
 
-export class OpenCodeConnectionError extends Error {}
-
-export class OpenCodeHttpError extends Error {
-  readonly status: number;
-
-  constructor(action: string, status: number, detail: string) {
-    super(`${action}: HTTP ${status}${detail ? ` — ${detail}` : ""}`);
-    this.status = status;
-  }
-}
-
-async function dispatchRequest(action: string, url: string, init: RequestInit): Promise<Response> {
-  const response = await fetch(url, init).catch((error: unknown) => {
-    throw new OpenCodeConnectionError(`${action}: ${error instanceof Error ? error.message : "Connection failed"}`);
-  });
-  if (!response.ok) {
-    const body = await response.text().catch(() => "");
-    let detail = response.statusText;
-    try {
-      const data = JSON.parse(body);
-      const message = data?.message ?? data?.error?.message ?? data?.error;
-      if (typeof message === "string") detail = message;
-    } catch {
-      if (!body.trimStart().startsWith("<")) detail = body.trim() || detail;
-    }
-    throw new OpenCodeHttpError(action, response.status, detail.slice(0, 300));
-  }
-  return response;
-}
-
 export async function createAndPromptOpenCodeSession(opts: {
   title?: string;
   directory: string;
@@ -1630,25 +1297,18 @@ export async function createAndPromptOpenCodeSession(opts: {
 }): Promise<string> {
   const srv = resolveServer(opts.serverId);
   const cfg = loadOpenCodeConfig();
-  const base = resolveOpenCodeBase(srv.endpoint);
+  const client = openCodeClient(srv);
   const cachedModels = serverModelsCache.get(srv.id)?.models;
   const discoveredDefaultModel = cachedModels?.find((m) => m.isDefault)?.key;
   const effectiveModelKey =
     opts.modelKey || srv.defaultModel || cfg.defaultModel || discoveredDefaultModel;
   const modelRef = parseModelKey(effectiveModelKey);
   const cleanTitle = opts.title?.trim();
-  const createRes = await dispatchRequest(`Create session on ${srv.name}`, `${base}/session`, {
-    method: "POST",
-    headers: buildServerHeaders(srv, true),
-    signal: AbortSignal.timeout(15000),
-    body: JSON.stringify({
-      ...(cleanTitle ? { title: cleanTitle } : {}),
-      location: { directory: opts.directory },
-      ...(modelRef ? { model: modelRef } : {}),
-    }),
-  });
-  const created = (await createRes.json()) as { data: { id: string } };
-  const sessionID = created.data.id;
+  const { id: sessionID } = await client.session.create({
+    title: cleanTitle || undefined,
+    location: { directory: opts.directory },
+    model: modelRef ?? undefined,
+  }, { signal: AbortSignal.timeout(15000) }).catch(rethrowClientError);
   opts.onSessionCreated?.(sessionID);
 
   if (opts.promptText.trim() || (opts.files && opts.files.length > 0)) {
@@ -1658,10 +1318,7 @@ export async function createAndPromptOpenCodeSession(opts: {
         directory: opts.directory,
       });
     } catch (err) {
-      await fetch(`${base}/session/${sessionID}`, {
-        method: "DELETE",
-        headers: buildServerHeaders(srv),
-      }).catch(() => {});
+      await client.session.remove({ sessionID }).catch(() => {});
       throw err;
     }
   }
@@ -1676,13 +1333,7 @@ export async function renameOpenCodeSession(
   const cleanTitle = title.trim();
   if (!sessionID || !cleanTitle) return;
   const srv = resolveServer(serverId);
-  const base = resolveOpenCodeBase(srv.endpoint);
-  const res = await fetch(`${base}/session/${sessionID}`, {
-    method: "PATCH",
-    headers: buildServerHeaders(srv, true),
-    body: JSON.stringify({ title: cleanTitle }),
-  });
-  if (!res.ok) throw new Error(`Rename session on ${srv.name} failed: ${res.status}`);
+  await openCodeClient(srv).session.update({ sessionID, title: cleanTitle }).catch(rethrowClientError);
 }
 
 export async function switchOpenCodeSessionModel(
@@ -1693,13 +1344,7 @@ export async function switchOpenCodeSessionModel(
   const modelRef = parseModelKey(modelKey);
   if (!sessionID || !modelRef) return;
   const srv = resolveServer(serverId);
-  const base = resolveOpenCodeBase(srv.endpoint);
-  const res = await fetch(`${base}/session/${sessionID}/model`, {
-    method: "POST",
-    headers: buildServerHeaders(srv, true),
-    body: JSON.stringify({ model: modelRef }),
-  });
-  if (!res.ok) throw new Error(`Switch model on ${srv.name} failed: ${res.status}`);
+  await openCodeClient(srv).session.switchModel({ sessionID, model: modelRef }).catch(rethrowClientError);
 }
 
 export async function cancelOpenCodeForm(
@@ -1709,12 +1354,7 @@ export async function cancelOpenCodeForm(
   message?: string,
 ): Promise<void> {
   const srv = resolveServer(serverId);
-  const base = resolveOpenCodeBase(srv.endpoint);
-  const query = message ? `?message=${encodeURIComponent(message)}` : "";
-  await fetch(`${base}/session/${sessionID}/form/${formID}${query}`, {
-    method: "DELETE",
-    headers: buildServerHeaders(srv),
-  }).catch(() => {});
+  await openCodeClient(srv).session.form.cancel({ sessionID, formID, message }).catch(rethrowClientError);
 }
 
 export async function sendOpenCodePrompt(
@@ -1730,24 +1370,14 @@ export async function sendOpenCodePrompt(
   },
 ): Promise<void> {
   const srv = resolveServer(serverId);
-  const base = resolveOpenCodeBase(srv.endpoint);
-  const headers = buildServerHeaders(srv);
+  const client = openCodeClient(srv);
 
   // Discover any pending forms on this session so steering while a question is open never deadlocks
   const formIds = new Set<string>();
   if (opts?.pendingFormId) formIds.add(opts.pendingFormId);
   if (!opts?.preserveForms) {
-    try {
-      const formRes = await fetch(`${base}/session/${sessionID}/form`, { headers });
-      if (formRes.ok) {
-        const formJson = (await formRes.json()) as { data?: Array<{ id?: string }> };
-        for (const f of formJson.data ?? []) {
-          if (f?.id) formIds.add(f.id);
-        }
-      }
-    } catch {
-      /* ignore form discovery errors */
-    }
+    const forms = await client.session.form.list({ sessionID }).catch(() => []);
+    for (const form of forms) formIds.add(form.id);
   }
 
   // Ensure command & skill catalog is warm when user uses `/` or `@`
@@ -1788,20 +1418,13 @@ export async function sendOpenCodePrompt(
       if (catalog?.commands.has(slashName)) {
         // 1a. Execute registered OpenCode slash command via `/session/:id/command`
         const matchedSkills = Array.from(skillIdSet).map((id) => ({ id }));
-        const cmdRes = await fetch(`${base}/session/${sessionID}/command`, {
-          method: "POST",
-          headers: buildServerHeaders(srv, true),
-          body: JSON.stringify({
-            name: slashName,
-            text: restArgs,
-            ...(apiFiles.length > 0 ? { files: apiFiles } : {}),
-            ...(matchedSkills.length > 0 ? { skills: matchedSkills } : {}),
-            delivery: "steer",
-          }),
-        }).catch(() => null);
-        if (cmdRes && cmdRes.ok) {
-          dispatched = true;
-        }
+        await client.session.command({
+          sessionID, name: slashName, text: restArgs,
+          files: apiFiles.length ? apiFiles : undefined,
+          skills: matchedSkills.length ? matchedSkills : undefined,
+          delivery: "steer",
+        }).catch(rethrowClientError);
+        dispatched = true;
       } else if (catalog?.skills.has(slashName)) {
         // 1b. Registered skill invoked with `/skill-id [args]`
         skillIdSet.add(slashName);
@@ -1833,29 +1456,18 @@ export async function sendOpenCodePrompt(
   // 1. Admit the steer prompt (with any matched skill attachments) to the session inbox first
   if (!dispatched) {
     const matchedSkills = Array.from(skillIdSet).map((id) => ({ id }));
-    await dispatchRequest(`Prompt on ${srv.name}`, `${base}/session/${sessionID}/prompt`, {
-      method: "POST",
-      headers: buildServerHeaders(srv, true),
-      body: JSON.stringify({
-        text: effectiveText,
-        ...(apiFiles.length > 0 ? { files: apiFiles } : {}),
-        ...(matchedSkills.length > 0 ? { skills: matchedSkills } : {}),
-        delivery: "steer",
-      }),
-    });
+    await client.session.prompt({
+      sessionID, text: effectiveText,
+      files: apiFiles.length ? apiFiles : undefined,
+      skills: matchedSkills.length ? matchedSkills : undefined,
+      delivery: "steer",
+    }).catch(rethrowClientError);
   }
 
   // 2. If the session was blocked on a pending question form, cancel the form so the agent unblocks and processes the steer
-  if (formIds.size > 0) {
-    await Promise.all(
-      Array.from(formIds).map((fid) =>
-        fetch(`${base}/session/${sessionID}/form/${fid}`, {
-          method: "DELETE",
-          headers,
-        }).catch(() => {}),
-      ),
-    );
-  }
+  await Promise.all(Array.from(formIds, formID =>
+    client.session.form.cancel({ sessionID, formID }).catch(() => {}),
+  ));
 
   // 3. If the session was blocked on a pending permission request, reject it so the steer can proceed
   if (opts?.pendingPermissionId) {
@@ -1876,15 +1488,7 @@ export async function replyOpenCodeForm(
   serverId?: string,
 ): Promise<void> {
   const srv = resolveServer(serverId);
-  const base = resolveOpenCodeBase(srv.endpoint);
-  const res = await fetch(`${base}/session/${sessionID}/form/${formID}/reply`, {
-    method: "POST",
-    headers: buildServerHeaders(srv, true),
-    body: JSON.stringify({
-      answer,
-    }),
-  });
-  if (!res.ok) throw new Error(`Form reply on ${srv.name} failed: ${res.status}`);
+  await openCodeClient(srv).session.form.reply({ sessionID, formID, answer }).catch(rethrowClientError);
 }
 
 export async function replyOpenCodePermission(
@@ -1894,16 +1498,7 @@ export async function replyOpenCodePermission(
   serverId?: string,
 ): Promise<void> {
   const srv = resolveServer(serverId);
-  const base = resolveOpenCodeBase(srv.endpoint);
-  const res = await fetch(
-    `${base}/session/${sessionID}/permission/${requestID}/reply`,
-    {
-      method: "POST",
-      headers: buildServerHeaders(srv, true),
-      body: JSON.stringify({ decision }),
-    },
-  );
-  if (!res.ok) throw new Error(`Permission reply on ${srv.name} failed: ${res.status}`);
+  await openCodeClient(srv).permission.reply({ sessionID, requestID, decision }).catch(rethrowClientError);
 }
 
 export async function interruptOpenCodeSession(
@@ -1911,31 +1506,12 @@ export async function interruptOpenCodeSession(
   serverId?: string,
 ): Promise<void> {
   const srv = resolveServer(serverId);
-  const base = resolveOpenCodeBase(srv.endpoint);
-  const headers = buildServerHeaders(srv);
-  try {
-    const formRes = await fetch(`${base}/session/${sessionID}/form`, { headers });
-    if (formRes.ok) {
-      const formJson = (await formRes.json()) as { data?: Array<{ id?: string }> };
-      await Promise.all(
-        (formJson.data ?? []).map((f) =>
-          f?.id
-            ? fetch(`${base}/session/${sessionID}/form/${f.id}`, {
-                method: "DELETE",
-                headers,
-              }).catch(() => {})
-            : Promise.resolve(),
-        ),
-      );
-    }
-  } catch {
-    /* ignore */
-  }
-  const res = await fetch(`${base}/session/${sessionID}/interrupt`, {
-    method: "POST",
-    headers,
-  });
-  if (!res.ok) throw new Error(`Interrupt on ${srv.name} failed: ${res.status}`);
+  const client = openCodeClient(srv);
+  const forms = await client.session.form.list({ sessionID }).catch(() => []);
+  await Promise.all(forms.map(({ id: formID }) =>
+    client.session.form.cancel({ sessionID, formID }).catch(() => {}),
+  ));
+  await client.session.interrupt({ sessionID }).catch(rethrowClientError);
 }
 
 export type SessionFileDiff = {
@@ -2060,64 +1636,8 @@ export async function fetchOpenCodeSessionSummary(
     return cached.summary;
   }
   const srv = resolveServer(serverId);
-  const base = resolveOpenCodeBase(srv.endpoint);
   try {
-    const res = await fetch(`${base}/session/${sessionID}/message?limit=50`, {
-      headers: buildServerHeaders(srv),
-    });
-    if (!res.ok) return cached?.summary ?? null;
-    const json = (await res.json()) as {
-      data?: Array<{
-        id?: string;
-        type?: string;
-        text?: string;
-        files?: Array<{
-          data?: string;
-          mime?: string;
-          name?: string;
-        }>;
-        skill?: string;
-        name?: string;
-        cost?: number;
-        metadata?: { displayText?: string };
-        error?: { message?: string };
-        time?: { created?: number; completed?: number };
-        content?: Array<{
-          type?: string;
-          text?: string;
-          name?: string;
-          state?: {
-            status?: string;
-            input?: {
-              command?: string;
-              path?: string;
-              pattern?: string;
-              query?: string;
-              url?: string;
-              id?: string;
-              description?: string;
-              oldString?: string;
-              newString?: string;
-              content?: string;
-              questions?: Array<{
-                header?: string;
-                question?: string;
-              }>;
-            };
-            metadata?: {
-              answers?: string[][];
-              files?: Array<{
-                file?: string;
-                patch?: string;
-                additions?: number;
-                deletions?: number;
-              }>;
-            };
-          };
-        }>;
-      }>;
-    };
-    const msgs = json.data ?? [];
+    const { data: msgs } = await openCodeClient(srv).message.list({ sessionID, limit: 50 });
     let lastAssistantText = "";
     let lastErrorText = "";
     let lastToolCall: string | undefined;
@@ -2131,14 +1651,14 @@ export async function fetchOpenCodeSessionSummary(
     // Walk chronologically from oldest to newest so turns, reasoning, tool steps & file diffs accumulate in order
     const chronological = [...msgs].reverse();
     for (const m of chronological) {
-      if (typeof m.cost === "number" && Number.isFinite(m.cost)) {
+      if (m.type === "assistant" && typeof m.cost === "number" && Number.isFinite(m.cost)) {
         totalCost += m.cost;
         hasCost = true;
       }
-      const msgTime = m.time?.completed ?? m.time?.created ?? 0;
+      const msgTime = (m.type === "assistant" ? m.time?.completed : undefined) ?? m.time?.created ?? 0;
       if (msgTime > updatedAt) updatedAt = msgTime;
 
-      if (m.error?.message?.trim()) {
+      if (m.type === "assistant" && m.error?.message?.trim()) {
         lastErrorText = `⚠️ ${m.error.message.trim()}`;
         const prevTurn = groupedTurns[groupedTurns.length - 1];
         if (prevTurn && prevTurn.role === "assistant" && !prevTurn.text) {
@@ -2148,15 +1668,8 @@ export async function fetchOpenCodeSessionSummary(
 
       if (m.type === "user") {
         lastErrorText = "";
-        const userParts: string[] = [];
-        const directUserText = (m.text || m.metadata?.displayText || "").trim();
-        if (directUserText) userParts.push(directUserText);
-        for (const part of m.content ?? []) {
-          if (part.type === "text" && part.text?.trim()) {
-            const pt = part.text.trim();
-            if (!userParts.includes(pt)) userParts.push(pt);
-          }
-        }
+        const displayText = m.metadata?.displayText;
+        const joinedUser = (m.text || (typeof displayText === "string" ? displayText : "")).trim();
         const userFiles: SessionTurnFile[] = (m.files ?? [])
           .filter((f) => Boolean(f?.mime || f?.name || f?.data))
           .map((f) => ({
@@ -2164,7 +1677,6 @@ export async function fetchOpenCodeSessionSummary(
             mime: f.mime || "application/octet-stream",
             data: f.data,
           }));
-        const joinedUser = userParts.join("\n\n").trim();
         if (joinedUser || userFiles.length > 0) {
           groupedTurns.push({
             id: m.id ?? `user_${groupedTurns.length}`,
@@ -2224,16 +1736,22 @@ export async function fetchOpenCodeSessionSummary(
         }
 
         if (part.type === "tool" && part.name) {
-          const inp = part.state?.input;
+          // Tool-specific properties are extensible JSON, not a fixed part of the message schema.
+          const state = part.state;
+          const input = state.status === "streaming" ? undefined : state.input;
+          const metadata = state.status === "streaming" ? undefined : state.metadata;
+          const field = (key: string) => typeof input?.[key] === "string" ? input[key] : undefined;
+          const path = field("path");
+          const pattern = field("pattern");
           const questionDetail =
-            part.name === "question" && Array.isArray(inp?.questions)
+            part.name === "question" && Array.isArray(input?.questions)
               ? (() => {
-                  const ans = part.state?.metadata?.answers;
+                  const ans = metadata?.answers;
                   const picked = Array.isArray(ans)
                     ? ans.flatMap((a) => (Array.isArray(a) ? a : [])).filter(Boolean)
                     : [];
-                  const headers = inp.questions
-                    .map((q) => q.header || q.question || "")
+                  const headers = input.questions
+                    .map(q => q && typeof q === "object" && !Array.isArray(q) ? q.header || q.question : "")
                     .filter(Boolean)
                     .join(", ");
                   if (picked.length > 0) {
@@ -2244,23 +1762,15 @@ export async function fetchOpenCodeSessionSummary(
               : "";
           const rawDetail =
             questionDetail ||
-            inp?.command?.replace(/\s+/g, " ").trim() ||
-            (inp?.path && inp?.pattern
-              ? `${inp.pattern} in ${shortFilePath(inp.path)}`
-              : inp?.path
-                ? shortFilePath(inp.path)
-                : inp?.pattern ||
-                  inp?.query ||
-                  inp?.url ||
-                  inp?.id ||
-                  inp?.description ||
-                  "");
+            field("command")?.replace(/\s+/g, " ").trim() ||
+            (path && pattern ? `${pattern} in ${shortFilePath(path)}` : path && shortFilePath(path)) ||
+            pattern || field("query") || field("url") || field("id") || field("description") || "";
           const shortDetail =
             rawDetail && rawDetail.length > 56 ? `${rawDetail.slice(0, 53)}…` : rawDetail;
           const label = shortDetail ? `${part.name} ${shortDetail}` : part.name;
           const st = part.state?.status;
           const status: SessionToolStep["status"] =
-            st === "running" || st === "pending" || st === "streaming"
+            st === "running" || st === "streaming"
               ? "running"
               : st === "error"
                 ? "error"
@@ -2276,13 +1786,14 @@ export async function fetchOpenCodeSessionSummary(
           curTurn.steps.push({ kind: "tool", ...stepObj });
           lastToolCall = label;
 
-          const metaFiles = part.state?.metadata?.files;
+          const metaFiles = metadata?.files;
           if (Array.isArray(metaFiles) && metaFiles.length > 0) {
             for (const mf of metaFiles) {
-              const file = mf.file?.trim();
+              if (!mf || typeof mf !== "object" || Array.isArray(mf)) continue;
+              const file = typeof mf.file === "string" && mf.file.trim();
               if (!file) continue;
               const prev = fileDiffMap.get(file);
-              const cleanPatch = mf.patch ? stripPatchHeader(mf.patch) : "";
+              const cleanPatch = typeof mf.patch === "string" ? stripPatchHeader(mf.patch) : "";
               const add = typeof mf.additions === "number" ? mf.additions : 0;
               const del = typeof mf.deletions === "number" ? mf.deletions : 0;
               fileDiffMap.set(file, {
@@ -2295,14 +1806,14 @@ export async function fetchOpenCodeSessionSummary(
             }
           } else if (
             (part.name === "edit" || part.name === "write") &&
-            part.state?.input?.path
+            path
           ) {
-            const file = part.state.input.path.trim();
+            const file = path.trim();
             const prev = fileDiffMap.get(file);
             const fb =
               part.name === "edit"
-                ? buildFallbackPatch(part.state.input.oldString, part.state.input.newString)
-                : buildFallbackPatch(undefined, part.state.input.content);
+                ? buildFallbackPatch(field("oldString"), field("newString"))
+                : buildFallbackPatch(undefined, field("content"));
             fileDiffMap.set(file, {
               file,
               shortFile: shortFilePath(file),
@@ -2374,15 +1885,7 @@ export async function deleteOpenCodeSession(
 ): Promise<void> {
   if (!sessionID) return;
   const srv = resolveServer(serverId);
-  const base = resolveOpenCodeBase(srv.endpoint);
-  try {
-    await fetch(`${base}/session/${sessionID}`, {
-      method: "DELETE",
-      headers: buildServerHeaders(srv),
-    });
-  } catch {
-    /* ignore deletion errors */
-  }
+  await openCodeClient(srv).session.remove({ sessionID }).catch(() => {});
 }
 
 export type BacklogSignal = "blocker" | "deadline" | "recent" | "agent" | "quick";
@@ -2503,14 +2006,8 @@ export async function suggestBacklogTasks(opts: {
   }
 
   try {
-    const base = resolveOpenCodeBase(srv.endpoint);
-    const testRes = await fetch(`${base}/session?limit=1`, {
-      headers: buildServerHeaders(srv),
-      signal: AbortSignal.timeout(2000),
-    });
-    if (!testRes.ok) {
-      return { suggestions: heuristicTop, source: "heuristic" };
-    }
+    const client = openCodeClient(srv);
+    await client.session.list({ limit: 1 }, { signal: AbortSignal.timeout(2000) });
 
     const candidates = scored.slice(0, 8).map((s) => {
       const t = backlogTasks.find((item) => item.id === s.taskId)!;
@@ -2543,22 +2040,10 @@ ${JSON.stringify(candidates, null, 2)}`;
     let assistantReply = "";
     while (Date.now() - pollStart < 5000) {
       await new Promise((r) => setTimeout(r, 500));
-      const msgRes = await fetch(`${base}/session/${sessionId}/message?limit=5`, {
-        headers: buildServerHeaders(srv),
-      });
-      if (!msgRes.ok) break;
-      const json = await msgRes.json();
-      const msgs = (json.data ?? []) as Array<{
-        type?: string;
-        text?: string;
-        content?: Array<{ type?: string; text?: string }>;
-      }>;
-      const assistant = msgs.find((m) => m.type === "assistant");
+      const json = await client.message.list({ sessionID: sessionId, limit: 5 });
+      const assistant = json.data.find(m => m.type === "assistant");
       if (assistant) {
-        const text =
-          assistant.text ||
-          assistant.content?.map((c) => c.text).filter(Boolean).join("\n") ||
-          "";
+        const text = assistantText(assistant);
         if (text.trim()) {
           assistantReply = text.trim();
           break;
@@ -2708,8 +2193,11 @@ export function findMatchingSessionsForJira(
   });
 }
 
+function assistantText(message: SessionMessageAssistant) {
+  return message.content.filter(part => part.type === "text").map(part => part.text).join("\n");
+}
+
 async function pollAssistantReply(
-  base: string,
   srv: OpenCodeServer,
   sessionId: string,
   timeoutMs = 60_000,
@@ -2718,39 +2206,17 @@ async function pollAssistantReply(
   let latestText = "";
   while (Date.now() - pollStart < timeoutMs) {
     await new Promise((r) => setTimeout(r, 700));
-    const [msgRes, actRes] = await Promise.all([
-      fetch(`${base}/session/${sessionId}/message?limit=12`, {
-        headers: buildServerHeaders(srv),
-      }),
-      fetch(`${base}/session/active`, {
-        headers: buildServerHeaders(srv),
-      }).catch(() => null),
+    const client = openCodeClient(srv);
+    const [json, active] = await Promise.all([
+      client.message.list({ sessionID: sessionId, limit: 12 }),
+      client.session.active().catch(() => null),
     ]);
-    if (!msgRes.ok) break;
-    const json = await msgRes.json();
-    const actJson =
-      actRes && actRes.ok
-        ? ((await actRes.json()) as { data?: Record<string, unknown> })
-        : { data: {} };
-    const isStillRunning = Boolean(actJson.data?.[sessionId]);
+    const isStillRunning = Boolean(active?.[sessionId]);
 
-    const msgs = (json.data ?? []) as Array<{
-      type?: string;
-      text?: string;
-      error?: { message?: string };
-      content?: Array<{ type?: string; text?: string }>;
-    }>;
-    const assistantMsgs = msgs.filter((m) => m.type === "assistant");
+    const assistantMsgs = json.data.filter(m => m.type === "assistant");
     const errMsg = assistantMsgs.find((m) => m.error?.message?.trim())?.error?.message?.trim();
     for (const assistant of assistantMsgs) {
-      const text =
-        assistant.text ||
-        assistant.content
-          ?.filter((c) => !c.type || c.type === "text")
-          .map((c) => c.text)
-          .filter(Boolean)
-          .join("\n") ||
-        "";
+      const text = assistantText(assistant);
       if (text.trim()) {
         latestText = text.trim();
         break;
@@ -2774,27 +2240,15 @@ export async function fetchAssignedJiraIssues(opts?: {
 }): Promise<JiraPullResult> {
   const srv = resolveServer(opts?.serverId);
   const cfg = loadOpenCodeConfig();
-  const base = resolveOpenCodeBase(srv.endpoint);
-
   try {
-    const testRes = await fetch(`${base}/session?limit=1`, {
-      headers: buildServerHeaders(srv),
-      signal: AbortSignal.timeout(2500),
-    });
-    if (!testRes.ok) {
-      return {
-        issues: loadCachedJiraIssues()?.issues ?? [],
-        serverName: srv.name,
-        fetchedAt: Date.now(),
-        error: `OpenCode server "${srv.name}" returned HTTP ${testRes.status}`,
-      };
-    }
-  } catch {
+    await openCodeClient(srv).session.list({ limit: 1 }, { signal: AbortSignal.timeout(2500) });
+  } catch (error) {
+    const reason = unwrapClientError(error);
     return {
       issues: loadCachedJiraIssues()?.issues ?? [],
       serverName: srv.name,
       fetchedAt: Date.now(),
-      error: `OpenCode server "${srv.name}" is unreachable. Start or connect OpenCode to query Jira MCP.`,
+      error: reason instanceof OpenCodeHttpError ? reason.message : `OpenCode server "${srv.name}" is unreachable. Start or connect OpenCode to query Jira MCP.`,
     };
   }
 
@@ -2836,7 +2290,7 @@ Return ONLY a raw JSON array (no markdown prose outside JSON) where each item ha
       modelKey: srv.defaultModel || cfg.defaultModel,
     });
 
-    const reply = await pollAssistantReply(base, srv, sessionId, 60_000);
+    const reply = await pollAssistantReply(srv, sessionId, 60_000);
     void deleteOpenCodeSession(sessionId, srv.id);
 
     const match = reply.match(/\[[\s\S]*\]/);
@@ -2916,7 +2370,6 @@ export async function syncSessionToJiraIssue(opts: {
   }
   const srv = resolveServer(opts.serverId);
   const cfg = loadOpenCodeConfig();
-  const base = resolveOpenCodeBase(srv.endpoint);
   const webUrl =
     getOpenCodeWebUrl(opts.sessionID, srv) || `http://127.0.0.1:49374/session/${opts.sessionID}`;
   const label = `OpenCode Session [${srv.id}] ${opts.sessionID}${opts.sessionTitle ? ` — ${opts.sessionTitle}` : ""}`;
@@ -2941,7 +2394,7 @@ export async function syncSessionToJiraIssue(opts: {
       serverId: srv.id,
       modelKey: srv.defaultModel || cfg.defaultModel,
     });
-    const reply = await pollAssistantReply(base, srv, helperSid, 45_000);
+    const reply = await pollAssistantReply(srv, helperSid, 45_000);
     void deleteOpenCodeSession(helperSid, srv.id);
     if (!reply) {
       return { ok: false, error: "Timed out waiting for Atlassian MCP response from OpenCode." };
@@ -2969,7 +2422,6 @@ export async function transitionJiraIssueStatus(opts: {
   }
   const srv = resolveServer(opts.serverId);
   const cfg = loadOpenCodeConfig();
-  const base = resolveOpenCodeBase(srv.endpoint);
 
   const promptText = `Transition Jira issue ${cleanKey} to one of these target statuses (in priority order): ${JSON.stringify(targets)}.
 Use a single \`execute\` call:
@@ -2987,7 +2439,7 @@ Use a single \`execute\` call:
       serverId: srv.id,
       modelKey: srv.defaultModel || cfg.defaultModel,
     });
-    const reply = await pollAssistantReply(base, srv, helperSid, 45_000);
+    const reply = await pollAssistantReply(srv, helperSid, 45_000);
     void deleteOpenCodeSession(helperSid, srv.id);
     if (!reply) {
       return { ok: false, error: "Timed out waiting for Jira transition response from OpenCode." };

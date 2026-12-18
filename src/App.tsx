@@ -1,3 +1,5 @@
+import { useOpenCodeSync } from "./useOpenCodeSync";
+import { QuestionFormCard, PermissionCard } from "./OpenCodeDecisions";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { handleOAuthCallback, load, refreshToken, save, startOAuth } from "./auth";
 import {
@@ -16,15 +18,12 @@ import {
   extractJiraKey,
   fetchAssignedJiraIssues,
   fetchOpenCodeSessionSummary,
-  fetchOpenCodeSnapshot,
   fetchServerProjects,
   fetchSlashItemsForServer,
   findMatchingSessionsForJira,
   formatTaskDescription,
   formAnswer,
-  visibleFormFields,
   getCachedSlashItems,
-  getOpenCodeEventUrl,
   getOpenCodeWebUrl,
   interruptOpenCodeSession,
   invalidateSessionSummary,
@@ -421,15 +420,10 @@ export default function App() {
 
   // --- OpenCode Flight Deck State (Multi-Server) ---
   const [ocConfig, setOcConfig] = useState<OpenCodeConfig>(() => loadOpenCodeConfig());
-  const [ocConnected, setOcConnected] = useState(false);
-  const [ocServerOnlineById, setOcServerOnlineById] = useState<Record<string, boolean>>({});
-  const [ocModelsByServer, setOcModelsByServer] = useState<Record<string, OpenCodeModelOption[]>>(
-    {},
-  );
-  const [ocProjectsByServer, setOcProjectsByServer] = useState<Record<string, OpenCodeRepo[]>>({});
-  const [ocSessions, setOcSessions] = useState<OpenCodeLiveSession[]>([]);
-  const ocSessionsRef = useRef<OpenCodeLiveSession[]>([]);
-  ocSessionsRef.current = ocSessions;
+  const {
+    ocConnected, ocServerOnlineById, ocModelsByServer, ocProjectsByServer, setOcProjectsByServer,
+    ocSessions, setOcSessions, ocSessionsRef, syncOpenCode, invalidatePoll, inFlightDispatchSessionIdsRef,
+  } = useOpenCodeSync(tasksRef, Boolean(token && projectId), ocConfig.servers);
   const [ocVerifyById, setOcVerifyById] = useState<Record<string, OpenCodeVerifyResult>>({});
   const [ocVerifying, setOcVerifying] = useState(false);
   const [authPromptServerId, setAuthPromptServerId] = useState<string | null>(null);
@@ -460,100 +454,8 @@ export default function App() {
     loadCachedJiraIssues(),
   );
   const jiraAutoFetchedRef = useRef(false);
-  const inFlightDispatchSessionIdsRef = useRef<Set<string>>(new Set());
   const jiraTransitionStageRef = useRef<Map<string, "in_progress" | "in_review" | "done">>(new Map());
   const prevOcStatusByIdRef = useRef<Map<string, OpenCodeLiveSession["status"]>>(new Map());
-
-  // Poll configured OpenCode servers every 3s + listen to SSE `/event` on default server
-  const pollNumber = useRef(0);
-  const appliedPoll = useRef(0);
-  const syncOpenCode = useCallback(async () => {
-    const poll = ++pollNumber.current;
-    const linked = tasksRef.current.flatMap((t) => parseTaskDescription(t.description).sessions);
-    const snap = await fetchOpenCodeSnapshot(new Set(linked));
-    if (poll <= appliedPoll.current) return;
-    appliedPoll.current = poll;
-    setOcConnected((prev) => (prev !== snap.connected ? snap.connected : prev));
-    setOcServerOnlineById((prev) => {
-      const keys = Object.keys(snap.serverOnlineById);
-      if (keys.length !== Object.keys(prev).length) return snap.serverOnlineById;
-      for (const k of keys) {
-        if (prev[k] !== snap.serverOnlineById[k]) return snap.serverOnlineById;
-      }
-      return prev;
-    });
-    if (snap.connected) {
-      setOcSessions((prev) => {
-        const merged: OpenCodeLiveSession[] = [];
-        const seenIds = new Set<string>();
-        for (const sess of snap.sessions) {
-          const isInFlight = inFlightDispatchSessionIdsRef.current.has(sess.id);
-          if (isInFlight && sess.status !== "running" && !sess.form && !sess.permission) {
-            merged.push({ ...sess, status: "running" });
-          } else {
-            merged.push(sess);
-          }
-          seenIds.add(sess.id);
-        }
-        // Preserve previous sessions for enabled servers that transiently failed this poll,
-        // or newly created sessions whose prompt dispatch is still in flight.
-        for (const sess of prev) {
-          if (
-            !seenIds.has(sess.id) &&
-            (snap.serverOnlineById[sess.serverId] === false ||
-              inFlightDispatchSessionIdsRef.current.has(sess.id))
-          ) {
-            merged.push(sess);
-            seenIds.add(sess.id);
-          }
-        }
-        if (prev.length === merged.length) {
-          const prevMap = new Map(prev.map((sess) => [sess.id, sess]));
-          const changed = merged.some((sess) => {
-            const prevSess = prevMap.get(sess.id);
-            return (
-              !prevSess ||
-              prevSess.title !== sess.title ||
-              prevSess.status !== sess.status ||
-              prevSess.modelKey !== sess.modelKey ||
-              prevSess.updatedAt !== sess.updatedAt ||
-              prevSess.idleAt !== sess.idleAt ||
-              prevSess.busyAt !== sess.busyAt ||
-              prevSess.form?.id !== sess.form?.id ||
-              prevSess.permission?.id !== sess.permission?.id
-            );
-          });
-          if (!changed) return prev;
-        }
-        return merged;
-      });
-      setOcModelsByServer((prev) => {
-        const srvKeys = Object.keys(snap.modelsByServer);
-        if (srvKeys.length !== Object.keys(prev).length) return snap.modelsByServer;
-        const changed = srvKeys.some((k) => {
-          const pList = prev[k] || [];
-          const nList = snap.modelsByServer[k] || [];
-          return (
-            pList.length !== nList.length ||
-            pList.some((m, idx) => m.key !== nList[idx]?.key)
-          );
-        });
-        return changed ? snap.modelsByServer : prev;
-      });
-      setOcProjectsByServer((prev) => {
-        const srvKeys = Object.keys(snap.projectsByServer);
-        const changed = srvKeys.some((k) => {
-          const pList = prev[k] || [];
-          const nList = snap.projectsByServer[k] || [];
-          return (
-            pList.length !== nList.length ||
-            pList.some((r, idx) => r.dir !== nList[idx]?.dir)
-          );
-        });
-        return changed ? { ...prev, ...snap.projectsByServer } : prev;
-      });
-    }
-  }, []);
 
   const syncedAutoTitleIdsRef = useRef<Set<string>>(new Set());
 
@@ -596,20 +498,7 @@ export default function App() {
       try {
         const all = await verifyAllOpenCodeServers(override);
         setOcVerifyById(all);
-        const onlineMap: Record<string, boolean> = {};
-        let anyOk = false;
-        for (const [id, r] of Object.entries(all)) {
-          onlineMap[id] = r.ok;
-          if (r.ok) anyOk = true;
-        }
-        setOcServerOnlineById(onlineMap);
-        setOcConnected(anyOk);
-        // Sync React state only if discoverLocalBridge() actually changed saved config in localStorage
-        setOcConfig((cur) => {
-          const fresh = loadOpenCodeConfig();
-          return JSON.stringify(fresh) === JSON.stringify(cur) ? cur : fresh;
-        });
-        if (anyOk) await syncOpenCode();
+        void syncOpenCode();
         const cfg = { ...loadOpenCodeConfig(), ...override };
         const defSrv = resolveServer(cfg.defaultServerId, cfg);
         return (
@@ -695,32 +584,8 @@ export default function App() {
 
   useEffect(() => {
     if (!token || !projectId) return;
-    syncOpenCode();
     void runVerifyOpenCode();
-    const iv = setInterval(syncOpenCode, 3000);
-    let es: EventSource | null = null;
-    let sseDebounce: ReturnType<typeof setTimeout> | null = null;
-    try {
-      const eventUrl = getOpenCodeEventUrl();
-      // Only open unauthenticated EventSource for same-origin /opencode-api bridge
-      if (eventUrl.startsWith("/")) {
-        es = new EventSource(eventUrl);
-        es.onmessage = () => {
-          if (sseDebounce) clearTimeout(sseDebounce);
-          sseDebounce = setTimeout(() => {
-            void syncOpenCode();
-          }, 500);
-        };
-      }
-    } catch {
-      /* SSE optional fallback to 3s polling */
-    }
-    return () => {
-      clearInterval(iv);
-      if (sseDebounce) clearTimeout(sseDebounce);
-      es?.close();
-    };
-  }, [token, projectId, syncOpenCode, runVerifyOpenCode, ocConfig.defaultServerId]);
+  }, [token, projectId, runVerifyOpenCode, ocConfig.defaultServerId]);
 
   // Background ticker: increments humanSec on expanded task and agentSec on any task whose linked OpenCode session is `running`
   useEffect(() => {
@@ -1307,7 +1172,7 @@ export default function App() {
     const linkedSessions = extra?.sessions ? [...extra.sessions] : [];
 
     const run = extra?.mode === "agent";
-    const online = ocServerOnlineById[serverId] ?? ocConnected;
+    const online = ocServerOnlineById[serverId] ?? false;
     const taskMeta = {
       note,
       prompt,
@@ -1877,6 +1742,7 @@ export default function App() {
         }
         throw error;
       } finally {
+        invalidatePoll(serverId);
         if (sid) inFlightDispatchSessionIdsRef.current.delete(sid);
         const inflight = inFlightSessionByTaskRef.current.get(currentTask.id);
         if (inflight) {
@@ -1901,16 +1767,14 @@ export default function App() {
         queued: false,
         jira: freshMeta.jira || jiraKey || undefined,
       });
-      void syncOpenCode();
-      window.setTimeout(() => void syncOpenCode(), 900);
-      window.setTimeout(() => void syncOpenCode(), 2200);
+      syncOpenCode(serverId);
       showToast(`Sent to ${serverId} (${sid.slice(0, 10)})`);
       if (!latestSid || nextDesc !== (freshTask.description ?? "")) {
         await updateTask(freshTask.id, { description: nextDesc }).catch(() => {});
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [drivingTaskId, syncOpenCode, token, ocConfig, roles.focus],
+    [drivingTaskId, syncOpenCode, invalidatePoll, token, ocConfig, roles.focus, ocProjectsByServer, ocModelsByServer],
   );
 
   // Tasks queued from mobile (`queue=1` in Todoist description) waiting for an OpenCode session
@@ -2216,7 +2080,17 @@ export default function App() {
     handToAgent,
   ]);
 
-  // Approve or reject pending OpenCode tool permission inline
+  // Ignore snapshots started before the server acknowledged this specific request.
+  const resumeAfterDecision = (live: OpenCodeLiveSession, kind: "form" | "permission") => {
+    invalidatePoll(live.serverId);
+    setOcSessions(prev => prev.map(session => {
+      if (session.id !== live.id || session[kind]?.id !== live[kind]?.id) return session;
+      const next = { ...session, [kind]: undefined };
+      next.status = next.form || next.permission ? "question" : "running";
+      return next;
+    }));
+  };
+
   const approvePermission = async (
     t: Task,
     decision: "once" | "always" | "reject" = "once",
@@ -2225,8 +2099,9 @@ export default function App() {
     if (!live?.permission) return;
     try {
       await replyOpenCodePermission(live.id, live.permission.id, decision, live.serverId);
+      resumeAfterDecision(live, "permission");
       invalidateSessionSummary(live.id);
-      syncOpenCode();
+      syncOpenCode(live.serverId);
       showToast(
         decision === "reject"
           ? `Rejected on ${live.serverId}`
@@ -2322,7 +2197,7 @@ export default function App() {
     submittingForms.current.add(form.id);
     try {
       await replyOpenCodeForm(live.id, form.id, formAnswer(form, answers), live.serverId);
-      appliedPoll.current = pollNumber.current;
+      resumeAfterDecision(live, "form");
       invalidateSessionSummary(live.id);
       if (steerPrompt?.trim()) {
         try {
@@ -2341,8 +2216,8 @@ export default function App() {
       showToast(error instanceof Error ? error.message : "Couldn't submit answer");
       return false;
     } finally {
-      await syncOpenCode();
       submittingForms.current.delete(form.id);
+      syncOpenCode(live.serverId);
     }
   };
 
@@ -3882,7 +3757,7 @@ function FocusView({
     keepSection?: boolean,
     files?: OpenCodeFileAttachment[],
   ) => void;
-  onApprove: (t: Task, decision?: "once" | "always" | "reject") => void;
+  onApprove: (t: Task, decision?: "once" | "always" | "reject") => Promise<void>;
   onAnswerForm: (
     t: Task,
     form: OpenCodeFormRequest,
@@ -4784,8 +4659,8 @@ function FocusView({
                   onHandToAgent(selectedTask, p, srvId, mdl, rp, nt, false, files);
                 }}
                 onApprove={(dec) => {
-                  onApprove(selectedTask, dec);
                   setSelectedId(selectedTask.id);
+                  return onApprove(selectedTask, dec);
                 }}
                 onAnswerForm={(form, answers, label, steer) => onAnswerForm(selectedTask, form, answers, label, steer)}
                 onInterrupt={() => onInterrupt(selectedTask)}
@@ -4953,7 +4828,7 @@ function BacklogView({
     keepSection?: boolean,
     files?: OpenCodeFileAttachment[],
   ) => void;
-  onApprove: (t: Task, decision?: "once" | "always" | "reject") => void;
+  onApprove: (t: Task, decision?: "once" | "always" | "reject") => Promise<void>;
   onAnswerForm: (
     t: Task,
     form: OpenCodeFormRequest,
@@ -6368,7 +6243,7 @@ function TaskRow({
     note?: string,
     files?: OpenCodeFileAttachment[],
   ) => void;
-  onApprove: (decision?: "once" | "always" | "reject") => void;
+  onApprove: (decision?: "once" | "always" | "reject") => Promise<void>;
   onAnswerForm: (
     form: OpenCodeFormRequest,
     answers: Record<string, string | string[]>,
@@ -6932,39 +6807,7 @@ function TaskRow({
           )}
 
           {/* Inline Permission Approval Bar directly on collapsed card */}
-          {liveSession?.permission && (
-            <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-orange-500/40 bg-zinc-950 px-3 py-2 text-[12px]">
-              <div className="min-w-0 truncate font-mono text-zinc-200">
-                <span className="text-orange-400">
-                  Allow {liveSession.permission.action}:{" "}
-                </span>
-                {liveSession.permission.resources.join(" ")}
-              </div>
-              <div className="flex shrink-0 items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => onApprove("once")}
-                  className="rounded bg-orange-600 px-2.5 py-1 font-medium text-white hover:bg-orange-500"
-                >
-                  Allow once
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onApprove("always")}
-                  className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-zinc-200 hover:border-zinc-600"
-                >
-                  Always
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onApprove("reject")}
-                  className="rounded px-2 py-1 text-zinc-400 hover:bg-zinc-900 hover:text-red-400"
-                >
-                  Reject
-                </button>
-              </div>
-            </div>
-          )}
+          {liveSession?.permission && <PermissionCard key={liveSession.permission.id} permission={liveSession.permission} onApprove={onApprove} />}
 
           {/* Inline Collapsible Diff Viewer */}
           {showDiff && filesChanged.length > 0 && (
@@ -6976,259 +6819,6 @@ function TaskRow({
         </div>
       )}
     </li>
-  );
-}
-
-function QuestionFormCard({
-  form,
-  fallbackTitle,
-  variant = "stage",
-  selectedByField: controlledSelected,
-  onSelectedChange,
-  onSubmitAnswers,
-  onSteer,
-}: {
-  form: OpenCodeFormRequest;
-  fallbackTitle?: string;
-  variant?: "compact" | "stage" | "zen";
-  selectedByField?: Record<string, string | string[]>;
-  onSelectedChange?: (next: Record<string, string | string[]>) => void;
-  onSubmitAnswers: (
-    answers: Record<string, string | string[]>,
-    summaryLabel: string,
-    steerPrompt?: string,
-  ) => Promise<boolean>;
-  onSteer: (steerText: string) => void;
-}) {
-  const [internalSelected, setInternalSelected] = useState<Record<string, string | string[]>>({});
-  const [inlineSteer, setInlineSteer] = useState("");
-  const selected = controlledSelected ?? internalSelected;
-
-  const updateSelected = (next: Record<string, string | string[]>) => {
-    if (onSelectedChange) {
-      onSelectedChange(next);
-    } else {
-      setInternalSelected(next);
-    }
-  };
-
-  useEffect(() => {
-    setInternalSelected({});
-    setInlineSteer("");
-  }, [form.id]);
-
-  const visibleFields = visibleFormFields(form, selected);
-  const isMulti =
-    form.fields.length > 1 || form.fields.some((f) => f.type === "multiselect");
-  const selectedCount = visibleFields.filter(f => (selected[f.key] ?? f.default) !== undefined).length;
-  const hasSelections = selectedCount > 0;
-  const cleanSteer = inlineSteer.trim();
-
-  const buildSummaryLabel = (ans: Record<string, string | string[]>) => {
-    const parts: string[] = [];
-    for (const f of form.fields) {
-      const v = ans[f.key];
-      if (v === undefined) continue;
-      if (Array.isArray(v)) {
-        if (v.length > 0) parts.push(v.join(", "));
-      } else if (v) {
-        const opt = f.options?.find((o) => o.value === v);
-        parts.push(opt?.label || v);
-      }
-    }
-    return parts.join(" · ") || "answer";
-  };
-
-  const handleOptionClick = (
-    field: OpenCodeFormRequest["fields"][number],
-    optValue: string,
-    optLabel: string,
-  ) => {
-    if (!isMulti && !cleanSteer) {
-      onSubmitAnswers({ [field.key]: optValue }, optLabel);
-      return;
-    }
-    const next = { ...selected };
-    if (field.type === "multiselect") {
-      const current = next[field.key] ?? field.default;
-      const prevArr = Array.isArray(current) ? current : [];
-      const exists = prevArr.includes(optValue);
-      const updated = exists
-        ? prevArr.filter((x) => x !== optValue)
-        : [...prevArr, optValue];
-      next[field.key] = updated;
-    } else {
-      if (next[field.key] === optValue) {
-        delete next[field.key];
-      } else {
-        next[field.key] = optValue;
-      }
-    }
-    updateSelected(next);
-  };
-
-  const handleSubmit = () => {
-    if (hasSelections) {
-      onSubmitAnswers(
-        selected,
-        buildSummaryLabel(selected),
-        cleanSteer || undefined,
-      );
-      return;
-    }
-    if (cleanSteer) {
-      onSteer(cleanSteer);
-      setInlineSteer("");
-    }
-  };
-
-  const containerCls =
-    variant === "compact"
-      ? "space-y-3 rounded-lg border border-zinc-800/90 bg-zinc-950/90 p-3"
-      : variant === "zen"
-        ? "space-y-3.5 rounded-xl border border-orange-500/40 bg-zinc-950/90 p-4 text-[13px]"
-        : "space-y-3.5 rounded-xl border border-orange-500/35 bg-zinc-950/80 p-3.5 text-[13px]";
-
-  const gridCls =
-    variant === "compact"
-      ? "grid gap-1.5 sm:grid-cols-3"
-      : variant === "zen"
-        ? "grid gap-2 pt-1 sm:grid-cols-2"
-        : "grid gap-2 pt-1 sm:grid-cols-2 xl:grid-cols-3";
-
-  return (
-    <div className={containerCls}>
-      {visibleFields.map((field, fIdx) => {
-        const curVal = selected[field.key] ?? field.default;
-        const options = field.type === "boolean"
-          ? [{ value: "true", label: "Yes", description: "" }, { value: "false", label: "No", description: "" }]
-          : field.options;
-        const isOption = (v: string) => options?.some(o => o.value === v);
-        const customValue = Array.isArray(curVal)
-          ? curVal.filter(v => !isOption(v)).join(", ")
-          : String(curVal ?? "");
-        const freeText = !options?.length || field.custom;
-        return (
-          <div key={field.key} className="space-y-2">
-            <div className="flex items-center justify-between gap-2">
-              <span
-                className={
-                  variant === "compact"
-                    ? "text-[13px] font-medium text-zinc-100"
-                    : "text-[15px] font-semibold text-zinc-100"
-                }
-              >
-                {form.fields.length > 1 ? `${fIdx + 1}. ` : ""}
-                {field.title || fallbackTitle || form.title}
-              </span>
-              {field.type === "multiselect" && (
-                <span className="shrink-0 font-mono text-[10px] uppercase tracking-wider text-orange-400/90">
-                  Multi-select
-                </span>
-              )}
-            </div>
-            {field.description && (
-              <p className={variant === "compact" ? "text-[12px] text-zinc-400" : "text-[13px] text-zinc-400"}>
-                {field.description}
-              </p>
-            )}
-            {field.type === "external" && field.url && /^https?:\/\//i.test(field.url) && (
-              <a href={field.url} target="_blank" rel="noreferrer" className="underline">Open link</a>
-            )}
-            {freeText && field.type !== "external" && (
-              <input aria-label={field.title || field.key} placeholder="Type your answer"
-                type={field.type === "number" || field.type === "integer" ? "number" : "text"}
-                value={isOption(customValue) ? "" : customValue}
-                onChange={(e) => {
-                  const text = e.target.value;
-                  const choices = Array.isArray(curVal) ? curVal.filter(isOption) : [];
-                  updateSelected({ ...selected, [field.key]: field.type === "multiselect" ? [...choices, ...(text ? [text] : [])] : text });
-                }}
-                onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); handleSubmit(); } }}
-                className="w-full rounded border border-zinc-700 bg-zinc-900 px-3 py-2" />
-            )}
-            {options && options.length > 0 && (
-              <div className={gridCls}>
-                {options.map((opt, idx) => {
-                  const isPicked = Array.isArray(curVal)
-                    ? curVal.includes(opt.value)
-                    : String(curVal ?? "") === opt.value;
-                  return (
-                    <button
-                      key={opt.value}
-                      type="button"
-                      onClick={() => handleOptionClick(field, opt.value, opt.label)}
-                      className={`group flex flex-col items-start rounded-lg border px-3 py-2 text-left transition-colors ${
-                        isPicked
-                          ? "border-orange-500 bg-orange-950/35 text-orange-100"
-                          : "border-zinc-800 bg-zinc-900/70 hover:border-orange-500/70 hover:bg-zinc-900"
-                      }`}
-                    >
-                      <div className="flex w-full items-center justify-between gap-1.5">
-                        <span
-                          className={`text-[12px] sm:text-[13px] font-medium ${
-                            isPicked
-                              ? "text-orange-300"
-                              : "text-zinc-100 group-hover:text-orange-400"
-                          }`}
-                        >
-                          {idx + 1}. {opt.label}
-                        </span>
-                        {isPicked && (
-                          <span className="shrink-0 font-mono text-[11px] font-bold text-orange-400">
-                            ✓
-                          </span>
-                        )}
-                      </div>
-                      {opt.description && (
-                        <span className="mt-0.5 line-clamp-2 text-[11px] sm:text-[12px] leading-snug text-zinc-400">
-                          {opt.description}
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        );
-      })}
-
-      {/* Inline Steer / Custom Reply bar inside the question card */}
-      <div className="flex items-center gap-2 border-t border-zinc-800/80 pt-2.5">
-        <input
-          type="text"
-          value={inlineSteer}
-          onChange={(e) => setInlineSteer(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && !e.shiftKey) {
-              e.preventDefault();
-              handleSubmit();
-            }
-          }}
-          placeholder={
-            hasSelections
-              ? "Add steer note to your selection (optional, Enter to submit)…"
-              : "Steer instead of answering (dismisses this question)…"
-          }
-          className="min-w-0 flex-1 rounded-lg border border-zinc-800 bg-zinc-900/90 px-3 py-1.5 text-[12px] sm:text-[13px] text-zinc-100 outline-none placeholder:text-zinc-500 focus:border-orange-500/70"
-        />
-        {(hasSelections || cleanSteer || isMulti) && (
-          <button
-            type="button"
-            disabled={!hasSelections && !cleanSteer}
-            onClick={handleSubmit}
-            className="shrink-0 rounded-lg bg-orange-600 px-3 py-1.5 text-[12px] font-semibold text-white transition-colors hover:bg-orange-500 disabled:cursor-not-allowed disabled:opacity-40"
-          >
-            {hasSelections && cleanSteer
-              ? "Submit + Steer →"
-              : hasSelections
-                ? `Submit${form.fields.length > 1 ? ` (${selectedCount}/${form.fields.length})` : ""} →`
-                : "Steer →"}
-          </button>
-        )}
-      </div>
-    </div>
   );
 }
 
@@ -7313,7 +6903,7 @@ function RowEditor({
     note?: string,
     files?: OpenCodeFileAttachment[],
   ) => void;
-  onApprove: (decision?: "once" | "always" | "reject") => void;
+  onApprove: (decision?: "once" | "always" | "reject") => Promise<void>;
   onAnswerForm: (
     form: OpenCodeFormRequest,
     answers: Record<string, string | string[]>,
@@ -8188,7 +7778,7 @@ function RowEditor({
           if (Array.isArray(val)) {
             if (val.length > 0) summaryParts.push(val.join(", "));
           } else if (val) {
-            const opt = f.options?.find((o) => o.value === val);
+            const opt = "options" in f ? f.options?.find(o => o.value === val) : undefined;
             summaryParts.push(opt?.label || val);
           }
         }
@@ -9214,37 +8804,7 @@ function RowEditor({
                   />
                 )}
 
-                {liveSession?.permission && (
-                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-orange-500/40 bg-zinc-950/90 px-4 py-2.5 text-[12px]">
-                    <div className="min-w-0 truncate font-mono text-zinc-200">
-                      <span className="text-orange-400">Allow {liveSession.permission.action}: </span>
-                      {liveSession.permission.resources.join(" ")}
-                    </div>
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => onApprove("once")}
-                        className="rounded bg-orange-600 px-3 py-1 font-medium text-white hover:bg-orange-500"
-                      >
-                        Allow once
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onApprove("always")}
-                        className="rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-zinc-200 hover:border-zinc-600"
-                      >
-                        Always
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onApprove("reject")}
-                        className="rounded px-2.5 py-1 text-zinc-400 hover:bg-zinc-900 hover:text-red-400"
-                      >
-                        Reject
-                      </button>
-                    </div>
-                  </div>
-                )}
+                {liveSession?.permission && <PermissionCard key={liveSession.permission.id} permission={liveSession.permission} onApprove={onApprove} />}
 
                 {summary?.filesChanged && summary.filesChanged.length > 0 && (
                   <InlineDiffViewer
@@ -9580,37 +9140,7 @@ function RowEditor({
               )}
 
               {/* Fallback if a tool permission is pending */}
-              {liveSession?.permission && (
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-orange-500/40 bg-zinc-950 px-3 py-2 text-[12px]">
-                  <div className="min-w-0 truncate font-mono text-zinc-200">
-                    <span className="text-orange-400">Allow {liveSession.permission.action}: </span>
-                    {liveSession.permission.resources.join(" ")}
-                  </div>
-                  <div className="flex shrink-0 items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => onApprove("once")}
-                      className="rounded bg-orange-600 px-2.5 py-1 font-medium text-white hover:bg-orange-500"
-                    >
-                      Allow once
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onApprove("always")}
-                      className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-zinc-200 hover:border-zinc-600"
-                    >
-                      Always
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onApprove("reject")}
-                      className="rounded px-2 py-1 text-zinc-400 hover:bg-zinc-900 hover:text-red-400"
-                    >
-                      Reject
-                    </button>
-                  </div>
-                </div>
-              )}
+              {liveSession?.permission && <PermissionCard key={liveSession.permission.id} permission={liveSession.permission} onApprove={onApprove} />}
 
               {/* Inline File Diff Viewer inside Expanded Drawer */}
               {summary?.filesChanged && summary.filesChanged.length > 0 && (
@@ -10148,7 +9678,7 @@ function TaskComposer({
     (!userTouchedTargetRef.current && parsed.repo) ||
     (pickedServerId === "none" ? "" : pickedRepo);
   const isTargetServerOnline = effectiveServerId
-    ? (ocServerOnlineById[effectiveServerId] ?? ocConnected)
+    ? (ocServerOnlineById[effectiveServerId] ?? false)
     : false;
   const targetLabel = effectiveRepo
     ? `${effectiveServerId || "agent"}/${shortRepo(effectiveRepo)}`
@@ -12786,11 +12316,11 @@ function SettingsPage({
                         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                           <div>
                             <label className="mb-1 block text-[11px] text-zinc-500">
-                              Endpoint URL (empty = local bridge)
+                              Endpoint URL (empty = local OpenCode)
                             </label>
                             <input
                               className={`${input} py-1.5 font-mono text-[12px]`}
-                              placeholder="http://127.0.0.1:49374/api or http://127.0.0.1:5173/opencode-api"
+                              placeholder="http://127.0.0.1:49374 or https://your-server"
                               value={srv.endpoint}
                               onChange={(e) => {
                                 updateServerField(srv.id, { endpoint: e.target.value.trim() });

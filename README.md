@@ -16,7 +16,10 @@ Frontend-only SPA (React + TypeScript + Vite + Tailwind) — no backend, deploys
 ## Architecture at a Glance
 
 - `src/App.tsx` — Main SPA UI: Todoist sync/optimistic queue, section workflow, countdown timer, task-linked OpenCode session drawer.
-- `src/opencode.ts` — Multi-server OpenCode client (`/session`, prompts, forms, permissions, diffs, Jira sync, task description metadata parser).
+- `src/openCodeClient.ts` — Browser transport for the official `@opencode/client`, including endpoint prefixes, authorization and error handling.
+- `src/opencode.ts` — Task metadata, OpenCode operations, summaries and Jira sync.
+- `src/useOpenCodeSync.ts` — Per-server event subscription, reconciliation and polling fallback.
+- `src/OpenCodeDecisions.tsx` — Forms and permission replies.
 - `src/auth.ts` — Todoist OAuth PKCE & API token management (`localStorage`).
 - `src/deviceSerial.ts` — Web Serial bridge for the ESP32 desk timer.
 - `vite.config.ts` — Dev proxy bridging `/opencode-api/*` (local `opencode service`) and `/opencode-homelab-api/*`.
@@ -68,3 +71,14 @@ npm run build   # outputs static files to dist/
 ```
 
 Serve `dist/` from any static host (GitHub Pages, Netlify, Vercel, nginx, ...). No server-side anything required.
+
+
+### OpenCode from GitHub Pages
+
+The static build bundles the browser client. The browser must be able to reach the configured OpenCode V2 server. GitHub Pages only serves the SPA; it does not proxy API calls or store server credentials.
+
+1. In Settings, set the OpenCode server URL (e.g. `https://your-server.example` or `https://your-server.example/api`). An empty local endpoint on Pages uses `http://127.0.0.1:49374/api` on **the viewing device**. Check the actual URL with `opencode service status`. For another device, use a reachable HTTPS endpoint.
+2. Allow the exact site origin in the server's CORS settings: `https://tasktorun.online` for this deployment, or `https://OWNER.github.io` for a project site (no repository path). Allow the browser's local network prompt if using loopback. Remote proxies must forward authorization, allow preflight and stream SSE without buffering.
+3. Enter the server password in Settings on a trusted device and verify the connection. Settings persist in browser storage. Do not put credentials into the URL, repository or build variables. The Vite bridges are for local development only.
+
+Run `node --test tests/opencode-workflow.test.mjs` and `npm run build` when updating `@opencode/client`. The Pages workflow runs both before deployment.

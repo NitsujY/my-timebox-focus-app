@@ -1,10 +1,59 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  createAndPromptOpenCodeSession, fetchOpenCodeSessionSummary, fetchOpenCodeSnapshot,
+  createAndPromptOpenCodeSession, fetchOpenCodeSessionSummary, fetchOpenCodeSnapshot, fetchSingleServerSnapshot,
+  openCodeClient, resolveOpenCodeBase, verifyServerConnection,
   OpenCodeConnectionError, OpenCodeHttpError, formAnswer, interruptOpenCodeSession, replyOpenCodeForm, replyOpenCodePermission,
   sendOpenCodePrompt, switchOpenCodeSessionModel, transitionJiraIssueStatus,
 } from '../src/opencode.ts';
+
+test('Pages connects directly and uses the same endpoint and auth for HTTP and SSE', async t => {
+  const oldWindow = globalThis.window;
+  globalThis.window = { location: new URL('https://example.github.io/my-timebox-focus-app/') };
+  t.after(() => {
+    if (oldWindow === undefined) delete globalThis.window;
+    else globalThis.window = oldWindow;
+  });
+  const server = { id: 'pages', name: 'Pages', endpoint: '', password: 'test-only' };
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    requests.push([url.origin + url.pathname, init.headers.get('authorization')]);
+    if (url.pathname.endsWith('/event')) {
+      return new Response('data: {"type":"server.connected"}\n\n', { headers: { 'Content-Type': 'text/event-stream' } });
+    }
+    return Response.json({ data: [] });
+  });
+  assert.equal(resolveOpenCodeBase(''), 'http://127.0.0.1:49374/api');
+  assert.equal(resolveOpenCodeBase('/opencode-api'), 'http://127.0.0.1:49374/api');
+  assert.throws(() => openCodeClient({ ...server, endpoint: 'unfinished.example' }), TypeError);
+  const client = openCodeClient(server);
+  await client.session.list();
+  for await (const event of client.event.subscribe()) {
+    assert.equal(event.type, 'server.connected');
+    break;
+  }
+  const remote = { ...server, endpoint: 'https://remote.example/proxy/api/', password: '' };
+  await openCodeClient(remote).session.active();
+  const auth = `Basic ${btoa('opencode:test-only')}`;
+  assert.deepEqual(requests, [
+    ['http://127.0.0.1:49374/api/session', auth],
+    ['http://127.0.0.1:49374/api/event', auth],
+    ['https://remote.example/proxy/api/session/active', null],
+  ]);
+});
+
+test('Vite bridge paths stay intact and verification surfaces HTTP 401', async t => {
+  const server = { id: 'bridge', name: 'Bridge', endpoint: '/opencode-api' };
+  const paths = [];
+  t.mock.method(globalThis, 'fetch', async url => {
+    paths.push(url.pathname);
+    return new Response(null, { status: 401 });
+  });
+  const result = await verifyServerConnection(server);
+  assert.equal(result.ok, false);
+  assert.match(result.error, /HTTP 401/);
+  assert.deepEqual(paths, ['/opencode-api/session', '/opencode-api/session/active']);
+});
 
 test('linked project question survives idle state and replies with typed values', async (t) => {
   const session = { id: 'ses_check', location: { directory: '/test project' } };
@@ -41,12 +90,43 @@ test('linked project question survives idle state and replies with typed values'
 });
 
 
+test('a failed project lookup preserves its question without blocking running → review elsewhere', async (t) => {
+  const server = { id: 'test', name: 'Test', endpoint: 'https://example.test/api' };
+  const linked = new Set(['ses_main', 'ses_other']);
+  const form = { id: 'form_other', sessionID: 'ses_other', fields: [] };
+  let running = true;
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    const { pathname, searchParams } = new URL(url);
+    if (pathname.endsWith('/session')) {
+      assert.equal(options.cache, 'no-store');
+      assert.ok(options.signal instanceof AbortSignal);
+      return Response.json({ data: [
+        { id: 'ses_main', location: { directory: '/main' }, time: { idle: running ? 0 : 123 } },
+        { id: 'ses_other', location: { directory: '/other' } },
+      ] });
+    }
+    if (pathname.endsWith('/active')) return Response.json({ data: running ? { ses_main: { type: 'running' } } : {} });
+    if (pathname.endsWith('/form') && searchParams.get('location[directory]') === '/other') {
+      return running ? Response.json({ data: [form] }) : new Response(null, { status: 503 });
+    }
+    return Response.json({ data: [] });
+  });
+  const first = await fetchSingleServerSnapshot(server, linked);
+  assert.deepEqual(first.sessions.map(s => s.status), ['running', 'question']);
+  running = false;
+  const next = await fetchSingleServerSnapshot(server, linked, first.sessions);
+  assert.equal(next.ok, true);
+  assert.deepEqual(next.sessions.map(s => s.status), ['ready', 'question']);
+  assert.equal(next.sessions[1].form.id, form.id);
+});
+
 test('daily session workflow uses the V2 routes', async (t) => {
   const writes = [];
   t.mock.method(globalThis, 'fetch', async (url, opts) => {
     const path = new URL(url, 'http://localhost').pathname;
     if (opts.method === 'POST') {
       writes.push([path.split('/').pop(), opts.body && JSON.parse(opts.body)]);
+      if (/\/(model|command|reply)$/.test(path)) return new Response(null, { status: 204 });
       return Response.json({ data: { id: 'ses_check' } });
     }
     let data = [];

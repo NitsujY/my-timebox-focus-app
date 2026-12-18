@@ -100,7 +100,7 @@ function opencodeBridgePlugin(): Plugin {
             res.setHeader("Cache-Control", "no-cache");
             res.setHeader("Connection", "keep-alive");
             const reader = upstream.body.getReader();
-            req.on("close", () => reader.cancel().catch(() => {}));
+            res.on("close", () => reader.cancel().catch(() => {}));
             while (true) {
               const { done, value } = await reader.read();
               if (done) break;
@@ -127,42 +127,6 @@ function opencodeBridgePlugin(): Plugin {
           res.end();
           return;
         }
-
-      if (req.url === "/health" || req.url?.startsWith("/health?")) {
-        const svc = resolveService();
-        const hl = resolveHomelab();
-        const port = server.config.server.port || 5173;
-        const cfgPath = join(homedir(), ".config", "opencode", "service.json");
-        let serviceCfg: { password?: string; cors?: string | string[] } = {};
-        try {
-          serviceCfg = JSON.parse(readFileSync(cfgPath, "utf8")) as {
-            password?: string;
-            cors?: string | string[];
-          };
-        } catch {
-          /* ignore */
-        }
-        res.statusCode = 200;
-        res.setHeader("Content-Type", "application/json");
-        res.end(
-          JSON.stringify({
-            ok: Boolean(svc),
-            upstream: svc?.base ?? null,
-            apiEndpoint: svc ? `${svc.base}/api` : null,
-            bridgeEndpoint: `http://localhost:${port}/opencode-api`,
-            password: serviceCfg.password ?? null,
-            cors: serviceCfg.cors ?? null,
-            homelab: {
-              upstream: hl.base,
-              apiEndpoint: "http://opencode:4096/api",
-              bridgeEndpoint: `http://localhost:${port}/opencode-homelab-api`,
-              tailscaleEndpoint: "https://opencode-homelab.taila12039.ts.net/api",
-              password: hl.password,
-            },
-          }),
-        );
-        return;
-      }
 
       const svc = resolveService();
       if (!svc) {
@@ -195,7 +159,7 @@ function opencodeBridgePlugin(): Plugin {
             res.setHeader("Cache-Control", "no-cache");
             res.setHeader("Connection", "keep-alive");
             const reader = upstream.body.getReader();
-            req.on("close", () => reader.cancel().catch(() => {}));
+            res.on("close", () => reader.cancel().catch(() => {}));
             while (true) {
               const { done, value } = await reader.read();
               if (done) break;
