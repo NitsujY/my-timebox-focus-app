@@ -357,11 +357,15 @@ let autoDiscoveredLocal: {
   checkedAt: number;
 } | null = null;
 
+let discoverLocalBridgeInFlight: Promise<LocalBridgeHealth | null> | null = null;
+
 export async function discoverLocalBridge(force = false): Promise<LocalBridgeHealth | null> {
   if (typeof window === "undefined") return null;
   if (!force && autoDiscoveredLocal && Date.now() - autoDiscoveredLocal.checkedAt < 15_000) {
     return null;
   }
+  if (!force && discoverLocalBridgeInFlight) return discoverLocalBridgeInFlight;
+  const run = (async (): Promise<LocalBridgeHealth | null> => {
   const isLocalHost =
     window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1";
   const candidates = isLocalHost
@@ -417,6 +421,13 @@ export async function discoverLocalBridge(force = false): Promise<LocalBridgeHea
   }
   autoDiscoveredLocal = { checkedAt: Date.now() };
   return null;
+  })();
+  discoverLocalBridgeInFlight = run;
+  try {
+    return await run;
+  } finally {
+    if (discoverLocalBridgeInFlight === run) discoverLocalBridgeInFlight = null;
+  }
 }
 
 function buildServerHeaders(srv: OpenCodeServer, jsonBody = false): Record<string, string> {
@@ -456,10 +467,12 @@ export type OpenCodeVerifyResult = {
 export async function verifyServerConnection(
   srv: OpenCodeServer,
 ): Promise<OpenCodeVerifyResult> {
+  const isHomelab = srv.id === "homelab" || isHomelabEndpoint(srv.endpoint);
   if (
-    (srv.id === "local" || srv.id === "homelab" || isHomelabEndpoint(srv.endpoint)) &&
-    (!srv.password?.trim() ||
-      (typeof window !== "undefined" && window.location.protocol === "https:"))
+    (srv.id === "local" && !srv.password?.trim()) ||
+    (isHomelab &&
+      (!srv.password?.trim() ||
+        (typeof window !== "undefined" && window.location.protocol === "https:")))
   ) {
     await discoverLocalBridge();
   }
@@ -1418,10 +1431,12 @@ async function fetchSingleServerSnapshot(srv: OpenCodeServer, linkedSessions: Se
   models: OpenCodeModelOption[];
   projects: OpenCodeRepo[];
 }> {
+  const isHomelab = srv.id === "homelab" || isHomelabEndpoint(srv.endpoint);
   if (
-    (srv.id === "local" || srv.id === "homelab" || isHomelabEndpoint(srv.endpoint)) &&
-    (!srv.password?.trim() ||
-      (typeof window !== "undefined" && window.location.protocol === "https:"))
+    (srv.id === "local" && !srv.password?.trim()) ||
+    (isHomelab &&
+      (!srv.password?.trim() ||
+        (typeof window !== "undefined" && window.location.protocol === "https:")))
   ) {
     await discoverLocalBridge();
   }
@@ -2937,6 +2952,71 @@ export async function syncSessionToJiraIssue(opts: {
     return {
       ok: false,
       error: e instanceof Error ? e.message : "Failed to link session in Jira",
+    };
+  }
+}
+
+
+export async function transitionJiraIssueStatus(opts: {
+  jiraKey: string;
+  targetStatuses: string[];
+  serverId?: string;
+}): Promise<{ ok: boolean; status?: string; skipped?: boolean; error?: string }> {
+  const cleanKey = opts.jiraKey.trim().toUpperCase();
+  const targets = opts.targetStatuses.map((s) => s.trim()).filter(Boolean);
+  if (!cleanKey || targets.length === 0) {
+    return { ok: false, error: "Missing Jira key or target statuses" };
+  }
+  const srv = resolveServer(opts.serverId);
+  const cfg = loadOpenCodeConfig();
+  const base = resolveOpenCodeBase(srv.endpoint);
+
+  const promptText = `Transition Jira issue ${cleanKey} to one of these target statuses (in priority order): ${JSON.stringify(targets)}.
+Use a single \`execute\` call:
+1. Prefer \`jira\` MCP (\`await search({ namespace: "jira" })\`) if available; otherwise use \`atlassian\` MCP (\`getAccessibleAtlassianResources\`, \`getJiraIssue\`, \`getTransitionsForJiraIssue\`, \`transitionJiraIssue\`).
+2. Check the current status of ${cleanKey}. If it already matches any target status (case-insensitive), do not transition and return \`{"ok": true, "status": "<currentStatus>", "skipped": true}\`.
+3. Otherwise, list available transitions for ${cleanKey} and find the first target status in priority order that matches a transition name or destination status name (case-insensitive, exact match first, then substring match).
+4. Execute that transition and return ONLY raw JSON: \`{"ok": true, "status": "<newStatus>"}\`. If no matching transition is available, return ONLY: \`{"ok": false, "error": "No matching transition"}\`.`;
+
+  let helperSid = "";
+  try {
+    helperSid = await createAndPromptOpenCodeSession({
+      title: `[MCP] Transition ${cleanKey} → ${targets[0]}`,
+      directory: srv.defaultDir || DEFAULT_WORKSPACE_DIR,
+      promptText,
+      serverId: srv.id,
+      modelKey: srv.defaultModel || cfg.defaultModel,
+    });
+    const reply = await pollAssistantReply(base, srv, helperSid, 45_000);
+    void deleteOpenCodeSession(helperSid, srv.id);
+    if (!reply) {
+      return { ok: false, error: "Timed out waiting for Jira transition response from OpenCode." };
+    }
+    const match = reply.match(/\{[\s\S]*\}/);
+    if (match) {
+      try {
+        const parsed = JSON.parse(match[0]) as {
+          ok?: boolean;
+          status?: string;
+          skipped?: boolean;
+          error?: string;
+        };
+        return {
+          ok: Boolean(parsed.ok),
+          status: parsed.status,
+          skipped: parsed.skipped,
+          error: parsed.error,
+        };
+      } catch {
+        /* fall through */
+      }
+    }
+    return { ok: true };
+  } catch (e) {
+    if (helperSid) void deleteOpenCodeSession(helperSid, srv.id);
+    return {
+      ok: false,
+      error: e instanceof Error ? e.message : "Failed to transition Jira issue",
     };
   }
 }
