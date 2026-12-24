@@ -622,6 +622,16 @@ export function resolveRepoDir(
   return `${srvRoot.replace(/\/+$/, "")}/${clean}`;
 }
 
+export type TaskMetaStatus = "backlog" | "queued" | "running" | "needs_you" | "done";
+
+const TASK_META_STATUSES = new Set<TaskMetaStatus>([
+  "backlog",
+  "queued",
+  "running",
+  "needs_you",
+  "done",
+]);
+
 export type TaskMeta = {
   note: string;
   prompt: string;
@@ -630,6 +640,7 @@ export type TaskMeta = {
   model?: string;
   sessions: string[];
   queued?: boolean;
+  status?: TaskMetaStatus;
   jira?: string;
 };
 
@@ -737,6 +748,7 @@ export function parseTaskDescription(desc?: string | null): TaskMeta {
       model: "",
       sessions: [],
       queued: false,
+      status: undefined,
       jira: "",
     };
 
@@ -746,6 +758,7 @@ export function parseTaskDescription(desc?: string | null): TaskMeta {
   let model = "";
   let sessions: string[] = [];
   let queued = false;
+  let status: TaskMetaStatus | undefined;
   let jira = "";
 
   const match = body.match(META_RE);
@@ -767,6 +780,12 @@ export function parseTaskDescription(desc?: string | null): TaskMeta {
         model = p.slice(6).trim();
       } else if (p.startsWith("jira=")) {
         jira = p.slice(5).trim().toUpperCase();
+      } else if (p.startsWith("status=")) {
+        const val = p.slice(7).trim() as TaskMetaStatus;
+        if (TASK_META_STATUSES.has(val)) {
+          status = val;
+          if (val === "queued") queued = true;
+        }
       } else if (p === "queue=1" || p === "queued=1") {
         queued = true;
       }
@@ -778,7 +797,7 @@ export function parseTaskDescription(desc?: string | null): TaskMeta {
   }
 
   if (body === "---") {
-    return { note: "", prompt: "", repo, server, model, sessions, queued, jira };
+    return { note: "", prompt: "", repo, server, model, sessions, queued, status, jira };
   }
 
   if (body.startsWith("---\n")) {
@@ -791,6 +810,7 @@ export function parseTaskDescription(desc?: string | null): TaskMeta {
       model,
       sessions,
       queued,
+      status,
       jira,
     };
   }
@@ -809,6 +829,7 @@ export function parseTaskDescription(desc?: string | null): TaskMeta {
       model,
       sessions,
       queued,
+      status,
       jira,
     };
   }
@@ -821,6 +842,7 @@ export function parseTaskDescription(desc?: string | null): TaskMeta {
     model,
     sessions,
     queued,
+    status,
     jira,
   };
 }
@@ -854,6 +876,10 @@ export function formatTaskDescription(meta: TaskMeta): string {
   if (meta.repo.trim()) {
     tags.push(`repo=${meta.repo.trim()}`);
   }
+  const status = meta.status ?? (meta.queued ? "queued" : undefined);
+  if (status) {
+    tags.push(`status=${status}`);
+  }
   if (meta.queued) {
     tags.push("queue=1");
   }
@@ -862,6 +888,30 @@ export function formatTaskDescription(meta: TaskMeta): string {
   }
 
   return parts.join("\n").trim();
+}
+
+export function deriveTaskMetaStatus(
+  task: { section_id?: string | null; completed_at?: string | null },
+  roles: { focus?: string; buffer?: string; backlog?: string; done?: string },
+  meta: TaskMeta,
+  liveSession?: { status: string },
+): TaskMetaStatus {
+  if (task.completed_at || (roles.done && task.section_id === roles.done)) {
+    return "done";
+  }
+  if (liveSession?.status === "running") {
+    return "running";
+  }
+  if (liveSession) {
+    return "needs_you";
+  }
+  if (meta.queued) {
+    return "queued";
+  }
+  if (!task.section_id || (roles.backlog && task.section_id === roles.backlog)) {
+    return "backlog";
+  }
+  return "queued";
 }
 
 export interface TaskContextCopyInput {

@@ -6,6 +6,9 @@ import {
   OpenCodeConnectionError, OpenCodeHttpError, formAnswer, interruptOpenCodeSession, replyOpenCodeForm, replyOpenCodePermission,
   sendOpenCodePrompt, switchOpenCodeSessionModel, transitionJiraIssueStatus,
   formatTaskContextForCopy,
+  parseTaskDescription,
+  formatTaskDescription,
+  deriveTaskMetaStatus,
 } from '../src/opencode.ts';
 
 test('Pages connects directly and uses the same endpoint and auth for HTTP and SSE', async t => {
@@ -300,4 +303,22 @@ test('formatTaskContextForCopy formats task and OpenCode context cleanly', () =>
   assert.match(out, /- Notes:\n  Line 1\n  Line 2/);
   assert.match(out, /- Session: ses_abc123 \(opencode -s ses_abc123\)/);
   assert.match(out, /Added refresh lock\./);
+});
+
+test('task meta status= round-trips and derives from section, queue, and session state', () => {
+  const parsed = parseTaskDescription('Fix bug\n---\nCheck logs\n[opencode:srv=local status=running]');
+  assert.equal(parsed.status, 'running');
+  assert.equal(parsed.queued, false);
+  assert.match(formatTaskDescription(parsed), /\[opencode:srv=local status=running\]$/);
+
+  const queuedFromStatus = parseTaskDescription('[opencode:srv=local status=queued]');
+  assert.equal(queuedFromStatus.status, 'queued');
+  assert.equal(queuedFromStatus.queued, true);
+
+  const roles = { focus: 'f', buffer: 'b', backlog: 'l', done: 'd' };
+  assert.equal(deriveTaskMetaStatus({ section_id: 'd' }, roles, parsed, { status: 'running' }), 'done');
+  assert.equal(deriveTaskMetaStatus({ section_id: 'f' }, roles, parsed, { status: 'running' }), 'running');
+  assert.equal(deriveTaskMetaStatus({ section_id: 'f' }, roles, parsed, { status: 'ready' }), 'needs_you');
+  assert.equal(deriveTaskMetaStatus({ section_id: 'l' }, roles, { ...parsed, queued: true }), 'queued');
+  assert.equal(deriveTaskMetaStatus({ section_id: 'l' }, roles, { ...parsed, queued: false }), 'backlog');
 });

@@ -14,6 +14,7 @@ import {
 import {
   clearTaskDraft,
   createAndPromptOpenCodeSession,
+  deriveTaskMetaStatus,
   dirToShortRepo,
   extractJiraKey,
   fetchAssignedJiraIssues,
@@ -75,6 +76,7 @@ import {
   type SessionSummary,
   type SessionTurn,
   type TaskMeta,
+  type TaskMetaStatus,
   type TriageResult,
   type TriageState,
 } from "./opencode";
@@ -1398,6 +1400,13 @@ export default function App() {
       await moveTo(t, roles.done);
     } else {
       try {
+        const isOpenCodeTask = Boolean(
+          meta.server || meta.repo || meta.prompt || meta.queued || meta.sessions.length > 0 || meta.status,
+        );
+        if (isOpenCodeTask && meta.status !== "done") {
+          const doneDesc = formatTaskDescription({ ...meta, queued: false, status: "done" });
+          await updateTask(t.id, { description: doneDesc }).catch(() => {});
+        }
         await mutate(token, { path: `/tasks/${t.id}/close`, method: "POST" });
         setTasks((ts) => ts.filter((x) => x.id !== t.id));
       } catch {
@@ -2032,6 +2041,36 @@ export default function App() {
       }
     };
   }, []);
+
+  // Mirror OpenCode/section state into [opencode:... status=...] so external tools can read task status from Todoist.
+  // ponytail: one centralized sync effect rather than threading status= through every mutation site.
+  const syncedMetaStatusRef = useRef<Map<string, TaskMetaStatus>>(new Map());
+  useEffect(() => {
+    if (!token) return;
+    for (const t of tasks) {
+      if (t.id.startsWith("tmp-")) continue;
+      const meta = parseTaskDescription(t.description);
+      const isOpenCodeTask = Boolean(
+        meta.server || meta.repo || meta.prompt || meta.queued || meta.sessions.length > 0 || meta.status,
+      );
+      if (!isOpenCodeTask) continue;
+      const linked = meta.sessions
+        .map((sid) => ocSessions.find((s) => s.id === sid))
+        .filter((s): s is OpenCodeLiveSession => Boolean(s));
+      const liveSession = linked[linked.length - 1];
+      const nextStatus = deriveTaskMetaStatus(t, roles, meta, liveSession);
+      if (meta.status === nextStatus) {
+        syncedMetaStatusRef.current.set(t.id, nextStatus);
+        continue;
+      }
+      if (syncedMetaStatusRef.current.get(t.id) === nextStatus) continue;
+      syncedMetaStatusRef.current.set(t.id, nextStatus);
+      const nextDesc = formatTaskDescription({ ...meta, status: nextStatus });
+      if (nextDesc !== (t.description ?? "")) {
+        void updateTask(t.id, { description: nextDesc }).catch(() => {});
+      }
+    }
+  }, [token, tasks, ocSessions, roles.focus, roles.buffer, roles.backlog, roles.done]);
 
   useEffect(() => {
     if (!autoPilot || !ocConnected) return;
