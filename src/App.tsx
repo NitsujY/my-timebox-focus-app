@@ -22,6 +22,7 @@ import {
   fetchSlashItemsForServer,
   findMatchingSessionsForJira,
   formatTaskDescription,
+  formatTaskContextForCopy,
   formAnswer,
   getCachedSlashItems,
   getOpenCodeWebUrl,
@@ -6964,7 +6965,7 @@ function RowEditor({
   const [prompt, setPrompt] = useState(() => draft?.prompt ?? initialMeta.prompt);
   const [repo, setRepo] = useState(initialMeta.repo);
   const [server, setServer] = useState(
-    liveSession?.serverId || initialMeta.server || "",
+    liveSession?.serverId || initialMeta.server || defaultServerId || "local",
   );
   const [model, setModel] = useState(liveSession?.modelKey || initialMeta.model || "");
   const [sessions, setSessions] = useState<string[]>(initialMeta.sessions);
@@ -6977,6 +6978,7 @@ function RowEditor({
   const [confirming, setConfirming] = useState(false);
   const [showMeta, setShowMeta] = useState(false);
   const [configOpen, setConfigOpen] = useState(false);
+  const [copiedContext, setCopiedContext] = useState(false);
   const [notesOpen, setNotesOpen] = useState(
     () => draft?.notesOpen ?? Boolean(draft?.note?.trim() || initialMeta.note?.trim()),
   );
@@ -7992,6 +7994,30 @@ function RowEditor({
 
   const currentProject = projects?.find((p) => p.id === t.project_id);
   const currentProjectName = currentProject?.name;
+  const handleCopyContext = () => {
+    const dir =
+      liveSession?.directory ||
+      serverRepos.find((r) => r.label === repo)?.dir ||
+      activeSrvObj?.defaultDir;
+    const text = formatTaskContextForCopy({
+      taskId: t.id,
+      title,
+      projectName: currentProjectName,
+      priority: t.priority,
+      durationMinutes: t.duration?.amount,
+      jiraKey: effectiveJira,
+      notes: note,
+      serverId: server || undefined,
+      repo: repo || undefined,
+      directory: server ? dir : undefined,
+      sessionId: activeSid || undefined,
+      lastAssistantText: summary?.lastAssistantText,
+    });
+    void navigator.clipboard?.writeText(text).then(() => {
+      setCopiedContext(true);
+      window.setTimeout(() => setCopiedContext(false), 1600);
+    });
+  };
 
   const configCapsuleEl = (
     <button
@@ -9017,6 +9043,19 @@ function RowEditor({
                 </button>
                 <button
                   type="button"
+                  onClick={handleCopyContext}
+                  title="Copy task & OpenCode context for external assistant (e.g. Meta Muse)"
+                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-[11px] transition-colors ${
+                    copiedContext
+                      ? "border-emerald-500/50 bg-emerald-500/10 text-emerald-300"
+                      : "border-zinc-800 bg-zinc-900/80 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+                  }`}
+                >
+                  <span>{copiedContext ? "✓" : "📋"}</span>
+                  <span className="hidden sm:inline">{copiedContext ? "Copied" : "Context"}</span>
+                </button>
+                <button
+                  type="button"
                   onClick={() => setShowMeta((s) => !s)}
                   title="More task options (Jira, session link, timer durations)"
                   className={`rounded-md border px-1.5 py-0.5 font-mono text-[11px] transition-colors ${
@@ -9500,6 +9539,14 @@ function RowEditor({
                       </select>
                     </label>
                   )}
+                  <button
+                    type="button"
+                    className={`${btn} ${copiedContext ? "border-emerald-500/50 text-emerald-300" : ""}`}
+                    title="Copy task & OpenCode context for external assistant (e.g. Meta Muse)"
+                    onClick={handleCopyContext}
+                  >
+                    {copiedContext ? "✓ Copied context" : "📋 Copy context"}
+                  </button>
                   <button
                     className={`ml-auto text-[12px] ${
                       confirming ? "text-red-500" : "text-zinc-600 hover:text-zinc-400"

@@ -864,6 +864,78 @@ export function formatTaskDescription(meta: TaskMeta): string {
   return parts.join("\n").trim();
 }
 
+export interface TaskContextCopyInput {
+  taskId: string;
+  title: string;
+  projectName?: string;
+  priority?: number;
+  durationMinutes?: number;
+  jiraKey?: string;
+  notes?: string;
+  serverId?: string;
+  repo?: string;
+  directory?: string;
+  sessionId?: string;
+  lastAssistantText?: string;
+}
+
+export function formatTaskContextForCopy(input: TaskContextCopyInput): string {
+  const lines: string[] = [
+    "[Timebox Focus Context]",
+    `- Todoist Task ID: ${input.taskId}`,
+    `- Title: ${input.title.trim() || "(untitled)"}`,
+  ];
+
+  const metaParts: string[] = [];
+  if (input.projectName?.trim()) metaParts.push(`Project: ${input.projectName.trim()}`);
+  if (input.priority && input.priority >= 1 && input.priority <= 4) {
+    metaParts.push(`Priority: p${5 - input.priority}`);
+  }
+  if (input.durationMinutes && input.durationMinutes > 0) {
+    metaParts.push(`Duration: ${input.durationMinutes}m`);
+  }
+  if (input.jiraKey?.trim()) metaParts.push(`Jira: ${input.jiraKey.trim()}`);
+  if (metaParts.length > 0) lines.push(`- ${metaParts.join(" | ")}`);
+
+  const notes = input.notes?.trim();
+  if (notes) {
+    lines.push("- Notes:");
+    for (const line of notes.split(/\r?\n/)) {
+      lines.push(`  ${line}`);
+    }
+  }
+
+  const hasOpenCode = Boolean(
+    input.serverId?.trim() ||
+      input.repo?.trim() ||
+      input.directory?.trim() ||
+      input.sessionId?.trim() ||
+      input.lastAssistantText?.trim(),
+  );
+  if (hasOpenCode) {
+    lines.push("- OpenCode:");
+    const targetParts: string[] = [];
+    if (input.serverId?.trim()) targetParts.push(`Server: ${input.serverId.trim()}`);
+    if (input.repo?.trim()) targetParts.push(`Repo: ${input.repo.trim()}`);
+    if (input.directory?.trim()) targetParts.push(`Dir: ${input.directory.trim()}`);
+    if (targetParts.length > 0) lines.push(`  - ${targetParts.join(" | ")}`);
+    if (input.sessionId?.trim()) {
+      const sid = input.sessionId.trim();
+      lines.push(`  - Session: ${sid} (opencode -s ${sid})`);
+    }
+    const summary = input.lastAssistantText?.trim();
+    if (summary) {
+      const clipped = summary.length > 1200 ? `${summary.slice(0, 1200).trimEnd()}…` : summary;
+      lines.push("  - Latest output:");
+      for (const line of clipped.split(/\r?\n/)) {
+        lines.push(`    ${line}`);
+      }
+    }
+  }
+
+  return lines.join("\n");
+}
+
 const serverModelsCache = new Map<string, { fetchedAt: number; models: OpenCodeModelOption[] }>();
 
 async function fetchServerModels(srv: OpenCodeServer, signal: AbortSignal): Promise<OpenCodeModelOption[]> {

@@ -5,6 +5,7 @@ import {
   openCodeClient, resolveOpenCodeBase, verifyServerConnection,
   OpenCodeConnectionError, OpenCodeHttpError, formAnswer, interruptOpenCodeSession, replyOpenCodeForm, replyOpenCodePermission,
   sendOpenCodePrompt, switchOpenCodeSessionModel, transitionJiraIssueStatus,
+  formatTaskContextForCopy,
 } from '../src/opencode.ts';
 
 test('Pages connects directly and uses the same endpoint and auth for HTTP and SSE', async t => {
@@ -275,4 +276,28 @@ test('transitionJiraIssueStatus dispatches MCP helper session and parses JSON re
   });
   assert.deepEqual(res, { ok: true, status: 'In Review', skipped: undefined, error: undefined });
   assert.ok(deleted.some((d) => d.endsWith('/session/ses_jira_tr')));
+});
+
+test('formatTaskContextForCopy formats task and OpenCode context cleanly', () => {
+  const out = formatTaskContextForCopy({
+    taskId: '8912345678',
+    title: 'Fix OAuth refresh',
+    projectName: 'mytodo',
+    priority: 4,
+    durationMinutes: 30,
+    jiraKey: 'DEV-42',
+    notes: 'Line 1\nLine 2',
+    serverId: 'local',
+    repo: 'my-timebox-focus-app',
+    directory: '/tmp/app',
+    sessionId: 'ses_abc123',
+    lastAssistantText: 'Added refresh lock.',
+  });
+  assert.match(out, /\[Timebox Focus Context\]/);
+  assert.match(out, /- Todoist Task ID: 8912345678/);
+  assert.match(out, /- Title: Fix OAuth refresh/);
+  assert.match(out, /Project: mytodo \| Priority: p1 \| Duration: 30m \| Jira: DEV-42/);
+  assert.match(out, /- Notes:\n  Line 1\n  Line 2/);
+  assert.match(out, /- Session: ses_abc123 \(opencode -s ses_abc123\)/);
+  assert.match(out, /Added refresh lock\./);
 });
