@@ -73,7 +73,7 @@ button, a, select {
   width: min(48rem, calc(100% - 2rem));
   height: min(38rem, 85dvh);
   max-height: calc(100dvh - 2rem);
-  overflow-y: auto;
+  overflow: hidden;
   overscroll-behavior: contain;
   color: #f4f4f5;
   background: #18181b;

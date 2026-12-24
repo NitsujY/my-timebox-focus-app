@@ -4254,6 +4254,20 @@ function FocusView({
                   → Focus
                 </button>
               )}
+              {triage === "queued" && !isQueuedForAgent && onDemote && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onDemote(t);
+                  }}
+                  title="Move to Backlog"
+                  aria-label="Move to Backlog"
+                  className="rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 text-[10px] text-zinc-400 hover:border-zinc-700 hover:text-zinc-200 transition-colors"
+                >
+                  ↓
+                </button>
+              )}
               {triage === "queued" && !isQueuedForAgent && !isAgentTask && (
                 <button
                   type="button"
@@ -9871,13 +9885,13 @@ function TaskComposer({
     <dialog ref={dialogRef} aria-label="New task" className="task-composer"
       onCancel={(event) => { event.preventDefault(); if (!busy) onCancel(); }}
       onKeyDown={(event) => event.stopPropagation()}>
-      <fieldset disabled={busy} className="flex min-h-0 flex-1 flex-col">
-        <header className="flex items-center justify-between border-b border-zinc-800 px-5 py-2">
+      <fieldset disabled={busy} className="flex min-h-0 flex-1 flex-col overflow-hidden">
+        <header className="flex shrink-0 items-center justify-between border-b border-zinc-800 px-5 py-2">
           <h2 className="text-base font-semibold">New task</h2>
           <button aria-label="Close and keep draft" onClick={onCancel} className="size-10 text-xl text-zinc-400">×</button>
         </header>
         <textarea ref={promptRef} aria-label="Task description" placeholder="Write a task…" value={v}
-          className="min-h-32 flex-1 resize-none overscroll-contain bg-transparent px-5 py-4 text-base leading-relaxed outline-none"
+          className="min-h-20 flex-1 resize-none overscroll-contain bg-transparent px-5 py-4 text-base leading-relaxed outline-none"
           onChange={(e) => {
             setV(e.target.value);
             setForceSlashOpen(false);
