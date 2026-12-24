@@ -296,7 +296,7 @@ test('formatTaskContextForCopy formats task and OpenCode context cleanly', () =>
     sessionId: 'ses_abc123',
     lastAssistantText: 'Added refresh lock.',
   });
-  assert.match(out, /\[Timebox Focus Context\]/);
+  assert.match(out, /\[TaskToRun Context\]/);
   assert.match(out, /- Todoist Task ID: 8912345678/);
   assert.match(out, /- Title: Fix OAuth refresh/);
   assert.match(out, /Project: mytodo \| Priority: p1 \| Duration: 30m \| Jira: DEV-42/);
