@@ -1113,11 +1113,12 @@ export default function App() {
       p.content = deriveTitleFromPrompt(p.content, 120);
     }
 
+    const roleFallback = extra?.targetRole ? activeRoles[extra.targetRole] : undefined;
     let resolvedFallback =
       fallbackSection && activeSectionList.some((s) => s.id === fallbackSection)
         ? fallbackSection
-        : extra?.targetRole
-          ? activeRoles[extra.targetRole]
+        : roleFallback && activeSectionList.some((s) => s.id === roleFallback)
+          ? roleFallback
           : undefined;
 
     if (!p.sectionName && !resolvedFallback && extra?.targetRole === "focus" && token && targetProjectId) {
@@ -1872,7 +1873,7 @@ export default function App() {
   );
 
   const trackJiraIssue = useCallback(
-    (issue: JiraAssignedIssue, matchedSessionIds: string[], targetRole: "focus" | "backlog") => {
+    async (issue: JiraAssignedIssue, matchedSessionIds: string[], targetRole: "focus" | "backlog") => {
       const title = `[${issue.key}] ${issue.summary}`;
       const noteParts = [issue.url, issue.description].filter(Boolean);
       const serverId = ocConfig.defaultServerId;
@@ -1880,7 +1881,7 @@ export default function App() {
       const discoveredNodeDefault = srvModels.find((m) => m.isDefault)?.key;
       const targetSrv = ocConfig.servers.find((s) => s.id === serverId);
       const resolvedModel = targetSrv?.defaultModel || ocConfig.defaultModel || discoveredNodeDefault;
-      void addTask(title, targetRole === "backlog" ? roles.backlog : roles.focus, {
+      const id = await addTask(title, targetRole === "backlog" ? roles.backlog : roles.focus, {
         jira: issue.key,
         repo: issue.suggestedRepo || undefined,
         server: serverId,
@@ -1890,7 +1891,10 @@ export default function App() {
         sessions: matchedSessionIds,
         mode: "save",
         targetRole,
+        captureFields: { duration: undefined, priority: undefined, sectionName: undefined },
       });
+      if (!id) return;
+      if (targetRole === "focus") setExpandedId(id);
       if (matchedSessionIds.length > 0) {
         void syncSessionToJiraIssue({
           jiraKey: issue.key,
@@ -2794,15 +2798,20 @@ export default function App() {
             onApprove={approvePermission}
             onAnswerForm={answerFormOption}
             onInterrupt={stopTaskSession}
-            onTrackOcSession={(s) => {
-              addTask(s.title, roles.focus, {
+            onTrackOcSession={async (s) => {
+              const title = s.title.trim() || `Session ${s.id.slice(0, 8)}`;
+              const id = await addTask(title, roles.focus, {
                 repo: s.repoShort,
                 server: s.serverId,
                 model: s.modelKey,
                 sessions: [s.id],
                 targetRole: "focus",
+                captureFields: { duration: undefined, priority: undefined, sectionName: undefined },
               });
-              showToast(`Tracked "${s.title}" (${s.serverId}) in Focus`);
+              if (id) {
+                setExpandedId(id);
+                showToast(`Tracked "${title}" (${s.serverId}) in Focus`);
+              }
             }}
             onIgnoreOcSession={(sid) => {
               const next = [...ignoredOcIds, sid];
