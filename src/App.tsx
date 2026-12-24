@@ -739,10 +739,24 @@ export default function App() {
         setExpandedId((current) => current === id ? created.id : current);
       });
       if (projectIdRef.current !== targetProjectId) return;
+      const fetchStartedAt = Date.now();
+      const fetchAllTasks = async (): Promise<Task[]> => {
+        const all: Task[] = [];
+        let cursor: string | null = null;
+        for (let i = 0; i < 20; i++) {
+          const qs = `project_id=${targetProjectId}&limit=200${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
+          const res = (await api(token, `/tasks?${qs}`)) as Task[] | { results?: Task[]; next_cursor?: string | null };
+          if (Array.isArray(res)) return res;
+          all.push(...(res.results ?? []));
+          if (!res.next_cursor) break;
+          cursor = res.next_cursor;
+        }
+        return all;
+      };
       const [pr, sec, ts] = await Promise.all([
         api(token, "/projects").catch(() => null),
         api(token, `/sections?project_id=${targetProjectId}`),
-        api(token, `/tasks?project_id=${targetProjectId}`),
+        fetchAllTasks(),
       ]);
       if (projectIdRef.current !== targetProjectId) return;
       syncedProjectRef.current = targetProjectId;
@@ -772,7 +786,7 @@ export default function App() {
         save("tb_roles", next);
         return next;
       });
-      if (!pendingWrites && Date.now() - lastWriteAt > 2000) {
+      if (!pendingWrites && lastWriteAt < fetchStartedAt - 2000) {
         const fetched = arr<Task>(ts);
         setTasks((prev) => {
           const prevById = new Map(prev.map((x) => [x.id, x]));
