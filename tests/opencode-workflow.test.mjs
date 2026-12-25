@@ -322,3 +322,24 @@ test('task meta status= round-trips and derives from section, queue, and session
   assert.equal(deriveTaskMetaStatus({ section_id: 'l' }, roles, { ...parsed, queued: true }), 'queued');
   assert.equal(deriveTaskMetaStatus({ section_id: 'l' }, roles, { ...parsed, queued: false }), 'backlog');
 });
+
+
+test('task meta park=1 and wait= round-trip cleanly', () => {
+  const withReason = formatTaskDescription({
+    note: 'Check PR',
+    prompt: '',
+    repo: 'app',
+    sessions: ['ses_1'],
+    parked: true,
+    wait: 'PR review',
+  });
+  assert.match(withReason, /wait=PR%20review/);
+  const parsed = parseTaskDescription(withReason);
+  assert.equal(parsed.parked, true);
+  assert.equal(parsed.wait, 'PR review');
+
+  const withoutReason = parseTaskDescription('[opencode:srv=local park=1]');
+  assert.equal(withoutReason.parked, true);
+  assert.equal(withoutReason.wait, undefined);
+  assert.match(formatTaskDescription(withoutReason), /park=1/);
+});

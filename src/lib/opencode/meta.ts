@@ -120,6 +120,16 @@ export function parseTaskDescription(desc?: string | null): TaskMeta {
         }
       } else if (p === "queue=1" || p === "queued=1") {
         base.queued = true;
+      } else if (p === "park=1" || p === "parked=1") {
+        base.parked = true;
+      } else if (p.startsWith("wait=")) {
+        const rawWait = p.slice(5).trim();
+        try {
+          base.wait = decodeURIComponent(rawWait);
+        } catch {
+          base.wait = rawWait;
+        }
+        if (base.wait) base.parked = true;
       }
     }
   }
@@ -159,6 +169,8 @@ export function formatTaskDescription(meta: TaskMeta): string {
   const status = meta.status ?? (meta.queued ? "queued" : undefined);
   if (status) tags.push(`status=${status}`);
   if (meta.queued) tags.push("queue=1");
+  if (meta.wait?.trim()) tags.push(`wait=${encodeURIComponent(meta.wait.trim())}`);
+  else if (meta.parked) tags.push("park=1");
   if (tags.length > 0) parts.push(`[opencode:${tags.join(" ")}]`);
 
   return parts.join("\n").trim();
@@ -166,13 +178,14 @@ export function formatTaskDescription(meta: TaskMeta): string {
 
 export function deriveTaskMetaStatus(
   task: { section_id?: string | null; completed_at?: string | null },
-  roles: { focus?: string; buffer?: string; backlog?: string; done?: string },
+  roles: { focus?: string; buffer?: string; waiting?: string; backlog?: string; done?: string },
   meta: TaskMeta,
   liveSession?: { status: string },
 ): TaskMetaStatus {
   if (task.completed_at || (roles.done && task.section_id === roles.done)) return "done";
   if (liveSession?.status === "running") return "running";
   if (liveSession) return "needs_you";
+  if (meta.parked || (roles.waiting && task.section_id === roles.waiting)) return "backlog";
   if (meta.queued) return "queued";
   if (!task.section_id || (roles.backlog && task.section_id === roles.backlog)) return "backlog";
   return "queued";

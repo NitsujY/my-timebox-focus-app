@@ -19,8 +19,11 @@ export function FocusView() {
     oc,
     addTask,
     completeWithLog,
+    parkTask,
+    unparkTask,
     focusTasks,
     bufferTasks,
+    waitingTasks,
     backlogTasks,
     setActiveTimer,
     setView,
@@ -163,7 +166,13 @@ export function FocusView() {
     [laneNeedsYou, laneWorking, laneParked, laneQueuedFocus, laneQueuedBuffer],
   );
   const selectedTask =
-    orderedBoardTasks.find((t) => t.id === selectedId) ?? orderedBoardTasks[0] ?? null;
+    orderedBoardTasks.find((t) => t.id === selectedId) ??
+    waitingTasks.find((t) => t.id === selectedId) ??
+    orderedBoardTasks[0] ??
+    null;
+  const selectedIsWaiting = Boolean(
+    selectedTask && waitingTasks.some((t) => t.id === selectedTask.id),
+  );
 
   useEffect(() => {
     if (selectedTask && !selectedId) setSelectedId(selectedTask.id);
@@ -208,11 +217,36 @@ export function FocusView() {
         completeWithLog(t);
       }}
       onMoveToFocus={isBuffer && focusId ? () => void todoist.moveTo(t, focusId) : undefined}
+      onPark={() => {
+        advanceAfterAction(t.id);
+        void parkTask(t);
+      }}
       onDemote={todoist.roles.backlog ? () => void oc.demoteToBacklog(t) : undefined}
       onStart={(mins) => {
         todoist.setExpandedId(t.id);
         setActiveTimer({ task: t, minutes: mins });
       }}
+      onRunAgent={(srvId) => {
+        selectTask(t.id, true);
+        void oc.dispatchTask(t, undefined, srvId);
+      }}
+    />
+  );
+
+  const renderWaitingCard = (t: Task) => (
+    <SidebarTaskCard
+      key={t.id}
+      task={t}
+      active={selectedTask?.id === t.id}
+      variant="focus"
+      isWaiting
+      onSelect={() => selectTask(t.id, true)}
+      onComplete={() => {
+        advanceAfterAction(t.id);
+        completeWithLog(t);
+      }}
+      onMoveToFocus={() => void unparkTask(t)}
+      onDemote={todoist.roles.backlog ? () => void oc.demoteToBacklog(t) : undefined}
       onRunAgent={(srvId) => {
         selectTask(t.id, true);
         void oc.dispatchTask(t, undefined, srvId);
@@ -241,6 +275,7 @@ export function FocusView() {
           laneQueuedBuffer={laneQueuedBuffer}
           bufferId={bufferId}
           renderCard={renderCard}
+          renderWaitingCard={renderWaitingCard}
           onOpenCompose={setComposeTarget}
           onOpenTriage={openTriage}
           onToggleSidebar={sidebar.toggleSidebar}
@@ -345,8 +380,18 @@ export function FocusView() {
                   })
                 }
                 onMove={
-                  selectedTask.section_id === bufferId && focusId
-                    ? (t) => void todoist.moveTo(t, focusId)
+                  selectedIsWaiting
+                    ? (t) => void unparkTask(t)
+                    : selectedTask.section_id === bufferId && focusId
+                      ? (t) => void todoist.moveTo(t, focusId)
+                      : undefined
+                }
+                onPark={
+                  !selectedIsWaiting
+                    ? (reason) => {
+                        advanceAfterAction(selectedTask.id);
+                        void parkTask(selectedTask, reason);
+                      }
                     : undefined
                 }
                 onDemote={todoist.roles.backlog ? oc.demoteToBacklog : undefined}

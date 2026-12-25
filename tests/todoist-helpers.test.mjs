@@ -37,10 +37,10 @@ test('sortTasks orders by priority desc, due asc, then added_at desc', () => {
 });
 
 test('detectRoleMap auto-detects sections and drops stale mappings', () => {
-  const list = [{ id: 's1', name: 'Today' }, { id: 's2', name: 'Done' }];
-  const map = { today: 's1', done: 's2' };
+  const list = [{ id: 's1', name: 'Today' }, { id: 's2', name: 'Done' }, { id: 's3', name: 'Waiting' }];
+  const map = { today: 's1', done: 's2', waiting: 's3' };
   const roles = detectRoleMap({ focus: 'stale_id', buffer: 'gone' }, list, map);
-  assert.deepEqual(roles, { focus: 's1', done: 's2' });
+  assert.deepEqual(roles, { focus: 's1', waiting: 's3', done: 's2' });
 });
 
 test('mergeRemoteTasks preserves locally linked OpenCode sessions before remote propagation', () => {

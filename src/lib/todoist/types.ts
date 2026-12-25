@@ -1,12 +1,13 @@
 export const PAGE = 50;
 
-export type Role = "focus" | "buffer" | "backlog" | "done";
+export type Role = "focus" | "buffer" | "waiting" | "backlog" | "done";
 export type RoleMap = Partial<Record<Role, string>>; // role -> todoist_section_id
 export type SectionInfo = { id: string; name: string };
 
 export const ROLE_DEF: { role: Role; label: string; names: string[] }[] = [
   { role: "focus", label: "Focus", names: ["focus", "today"] },
   { role: "buffer", label: "Buffer", names: ["buffer"] },
+  { role: "waiting", label: "Waiting", names: ["waiting", "pending", "parked", "blocked"] },
   { role: "backlog", label: "Backlog", names: ["backlog", "inbox", "later", "someday"] },
   { role: "done", label: "Done", names: ["done"] },
 ];

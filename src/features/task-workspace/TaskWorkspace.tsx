@@ -20,6 +20,7 @@ export function TaskWorkspace({
   onHandToAgent,
   onStartCountdown,
   onMove,
+  onPark,
   onDemote,
   onComplete,
   onDelete,
@@ -37,6 +38,7 @@ export function TaskWorkspace({
   ) => void;
   onStartCountdown?: () => void;
   onMove?: (t: Task) => void;
+  onPark?: (reason?: string) => void;
   onDemote?: (t: Task) => void;
   onComplete?: () => void;
   onDelete: (t: Task) => void;
@@ -377,6 +379,7 @@ export function TaskWorkspace({
         zen={zen}
         isAgentActive={isAgentActive}
         onMove={onMove}
+        onPark={onPark}
         onDemote={onDemote}
         onComplete={onComplete}
         onInterrupt={onInterrupt}

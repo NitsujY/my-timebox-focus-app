@@ -8,9 +8,11 @@ export function SidebarTaskCard({
   active,
   variant = "focus",
   isBuffer = false,
+  isWaiting = false,
   onSelect,
   onComplete,
   onMoveToFocus,
+  onPark,
   onDemote,
   onStart,
   onRunAgent,
@@ -19,9 +21,11 @@ export function SidebarTaskCard({
   active: boolean;
   variant?: "focus" | "backlog";
   isBuffer?: boolean;
+  isWaiting?: boolean;
   onSelect: () => void;
   onComplete: () => void;
   onMoveToFocus?: () => void;
+  onPark?: () => void;
   onDemote?: () => void;
   onStart?: (minutes: number) => void;
   onRunAgent: (serverId?: string) => void;
@@ -56,7 +60,9 @@ export function SidebarTaskCard({
   const isQueuedForAgent = !liveSession && Boolean(meta.queued);
   const priLabel = t.priority === 4 ? "P1" : t.priority === 3 ? "P2" : t.priority === 2 ? "P3" : null;
 
-  const statusLabel = liveSession?.form
+  const statusLabel = isWaiting
+    ? `Waiting${meta.wait ? ` · ${meta.wait}` : ""}`
+    : liveSession?.form
     ? "Question"
     : liveSession?.permission
       ? "Permission"
@@ -71,7 +77,9 @@ export function SidebarTaskCard({
               : `${variant === "focus" ? "Focus · " : ""}${spent > 0 ? `${spent}m/` : ""}${planned}m`;
 
   const statusCls =
-    triage === "needs_you"
+    isWaiting
+      ? "text-amber-300/90"
+      : triage === "needs_you"
       ? liveSession?.form || liveSession?.permission
         ? "font-medium text-orange-400"
         : "font-medium text-emerald-400"
@@ -155,7 +163,21 @@ export function SidebarTaskCard({
               </button>
             )}
 
-            {onMoveToFocus && (variant === "backlog" || (triage === "queued" && !isQueuedForAgent && isBuffer)) && (
+            {onPark && !isWaiting && triage === "needs_you" && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onPark();
+                }}
+                title="Park in Waiting (pending on something else)"
+                className="rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 text-[10px] text-amber-300/90 hover:border-amber-500/50 hover:text-amber-200"
+              >
+                ⏸ Park
+              </button>
+            )}
+
+            {onMoveToFocus && (isWaiting || variant === "backlog" || (triage === "queued" && !isQueuedForAgent && isBuffer)) && (
               <button
                 type="button"
                 onClick={(e) => {

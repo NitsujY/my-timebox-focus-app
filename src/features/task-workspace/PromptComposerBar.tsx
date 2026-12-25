@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { ModelSelect } from "../../components/ModelSelect";
 import { SlashCommandMenu } from "../../components/SlashCommandMenu";
 import { useApp } from "../../context/AppContext";
@@ -12,6 +13,7 @@ export function PromptComposerBar({
   zen,
   isAgentActive,
   onMove,
+  onPark,
   onDemote,
   onComplete,
   onInterrupt,
@@ -21,12 +23,15 @@ export function PromptComposerBar({
   zen: boolean;
   isAgentActive: boolean;
   onMove?: (t: Task) => void;
+  onPark?: (reason?: string) => void;
   onDemote?: (t: Task) => void;
   onComplete?: () => void;
   onInterrupt?: () => void;
 }) {
   const { oc } = useApp();
   const { slash, attachments } = ws;
+  const [parkOpen, setParkOpen] = useState(false);
+  const [parkReason, setParkReason] = useState("");
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (slash.isOpen && slash.filteredItems.length > 0) {
@@ -214,6 +219,60 @@ export function PromptComposerBar({
             >
               → Focus
             </button>
+          )}
+          {!zen && onPark && (
+            parkOpen ? (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  onPark(parkReason);
+                  setParkReason("");
+                  setParkOpen(false);
+                }}
+                className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-zinc-950 px-1.5 py-0.5"
+              >
+                <input
+                  type="text"
+                  autoFocus
+                  value={parkReason}
+                  onChange={(e) => setParkReason(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") {
+                      e.preventDefault();
+                      setParkOpen(false);
+                      setParkReason("");
+                    }
+                  }}
+                  placeholder="Waiting on… (optional)"
+                  className="w-36 bg-transparent text-[11px] text-zinc-200 outline-none placeholder:text-zinc-600"
+                />
+                <button
+                  type="submit"
+                  className="rounded bg-amber-600/80 px-1.5 py-0.5 text-[10.5px] font-medium text-white hover:bg-amber-500"
+                >
+                  Park
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setParkOpen(false);
+                    setParkReason("");
+                  }}
+                  className="px-0.5 text-[11px] text-zinc-500 hover:text-zinc-300"
+                >
+                  ×
+                </button>
+              </form>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setParkOpen(true)}
+                title="Park in Waiting (pending on something else)"
+                className="inline-flex h-6.5 items-center rounded border border-zinc-800 bg-zinc-900 px-2 text-[11.5px] text-amber-300/90 hover:border-amber-500/50 hover:bg-zinc-800"
+              >
+                ⏸ Park
+              </button>
+            )
           )}
           {!zen && onDemote && (
             <button

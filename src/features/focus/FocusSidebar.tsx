@@ -1,4 +1,4 @@
-import type { ReactNode, RefObject } from "react";
+import { useState, type ReactNode, type RefObject } from "react";
 import { useApp } from "../../context/AppContext";
 import { save } from "../../lib/storage";
 import { todayStr } from "../../lib/todoist/api";
@@ -20,6 +20,7 @@ export function FocusSidebar({
   laneQueuedBuffer,
   bufferId,
   renderCard,
+  renderWaitingCard,
   onOpenCompose,
   onOpenTriage,
   onToggleSidebar,
@@ -37,12 +38,14 @@ export function FocusSidebar({
   laneQueuedBuffer: Task[];
   bufferId?: string;
   renderCard: (t: Task, isBuffer?: boolean) => ReactNode;
+  renderWaitingCard?: (t: Task) => ReactNode;
   onOpenCompose: (target: "focus" | "buffer") => void;
   onOpenTriage: () => void;
   onToggleSidebar: () => void;
 }) {
-  const { todoist, oc, jira, focusTasks, backlogTasks, trackOcSession, unlinkedOcSessions } =
+  const { todoist, oc, jira, focusTasks, waitingTasks, backlogTasks, trackOcSession, unlinkedOcSessions } =
     useApp();
+  const [waitingOpen, setWaitingOpen] = useState(false);
   const cap = todoist.prefs.focusCap;
   const isAuthRequired =
     !oc.ocConnected && Object.values(oc.ocVerifyById).some((v) => v?.error?.includes("401"));
@@ -211,6 +214,27 @@ export function FocusSidebar({
           </button>
         )}
       </section>
+
+      {waitingTasks.length > 0 && renderWaitingCard && (
+        <section className="queue-lane border-t border-zinc-900 pt-2">
+          <button
+            type="button"
+            onClick={() => setWaitingOpen((o) => !o)}
+            className="flex w-full items-center justify-between px-1 py-0.5 text-left text-xs font-medium text-amber-300/90 hover:text-amber-200"
+          >
+            <span className="flex items-center gap-1.5">
+              <span aria-hidden="true" className="w-4 text-center">
+                {waitingOpen ? "▾" : "▸"}
+              </span>
+              <span>Waiting / Parked</span>
+            </span>
+            <span className="font-mono text-[10.5px] tabular-nums text-zinc-500">
+              {waitingTasks.length}
+            </span>
+          </button>
+          {waitingOpen && <ul className="mt-1 space-y-1">{waitingTasks.map(renderWaitingCard)}</ul>}
+        </section>
+      )}
 
       {unlinkedOcSessions.length > 0 && (
         <section className="border-t border-zinc-900 pt-2">

@@ -180,6 +180,8 @@ export type TaskMeta = {
   queued?: boolean;
   status?: TaskMetaStatus;
   jira?: string;
+  parked?: boolean;
+  wait?: string;
 };
 
 export interface TaskDraft {

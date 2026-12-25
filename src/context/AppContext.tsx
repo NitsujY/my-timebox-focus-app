@@ -189,6 +189,60 @@ function useAppValue() {
     [addTask, todoist, showToast],
   );
 
+  const parkTask = useCallback(
+    async (t: Task, reason?: string) => {
+      const cleanReason = reason?.trim() || undefined;
+      const meta = parseTaskDescription(t.description);
+      const nextDesc = formatTaskDescription({
+        ...meta,
+        queued: false,
+        status: meta.status === "queued" ? undefined : meta.status,
+        parked: true,
+        wait: cleanReason,
+      });
+      if (nextDesc !== (t.description ?? "").trim()) {
+        await todoist.updateTask(t.id, { description: nextDesc });
+      }
+      let targetSectionId = todoist.roles.waiting;
+      if (!targetSectionId && todoist.token && todoist.projectId) {
+        try {
+          const created = await todoist.createSection("Waiting", todoist.projectId);
+          targetSectionId = created.id;
+          todoist.updateRoles({ ...todoist.roles, waiting: created.id });
+        } catch {
+          /* offline or API failure: fall back to backlog with park=1 metadata */
+        }
+      }
+      if (!targetSectionId) targetSectionId = todoist.roles.backlog;
+      if (targetSectionId && t.section_id !== targetSectionId) {
+        await todoist.moveTo(t, targetSectionId);
+      }
+      showToast(cleanReason ? `Parked in Waiting: ${cleanReason}` : "Parked in Waiting");
+    },
+    [todoist, showToast],
+  );
+
+  const unparkTask = useCallback(
+    async (t: Task) => {
+      const meta = parseTaskDescription(t.description);
+      if (meta.parked || meta.wait) {
+        const nextDesc = formatTaskDescription({
+          ...meta,
+          parked: undefined,
+          wait: undefined,
+        });
+        if (nextDesc !== (t.description ?? "").trim()) {
+          await todoist.updateTask(t.id, { description: nextDesc });
+        }
+      }
+      if (todoist.roles.focus && t.section_id !== todoist.roles.focus) {
+        await todoist.moveTo(t, todoist.roles.focus);
+      }
+      showToast(`Moved "${t.content}" to Focus`);
+    },
+    [todoist, showToast],
+  );
+
   const focusTasks = useMemo(
     () => sortTasks(todoist.tasks.filter((t) => t.section_id === todoist.roles.focus)),
     [todoist.tasks, todoist.roles.focus],
@@ -200,15 +254,28 @@ function useAppValue() {
         : [],
     [todoist.tasks, todoist.prefs.bufferOn, todoist.roles.buffer],
   );
-  const backlogTasks = useMemo(
+  const waitingTasks = useMemo(
     () =>
       sortTasks(
-        todoist.tasks.filter(
-          (t) => t.section_id == null || t.section_id === todoist.roles.backlog,
-        ),
+        todoist.tasks.filter((t) => {
+          if (todoist.roles.waiting && t.section_id === todoist.roles.waiting) return true;
+          const isBacklogOrUnsectioned =
+            t.section_id == null || t.section_id === todoist.roles.backlog;
+          return isBacklogOrUnsectioned && Boolean(parseTaskDescription(t.description).parked);
+        }),
       ),
-    [todoist.tasks, todoist.roles.backlog],
+    [todoist.tasks, todoist.roles.waiting, todoist.roles.backlog],
   );
+  const backlogTasks = useMemo(() => {
+    const waitingIds = new Set(waitingTasks.map((t) => t.id));
+    return sortTasks(
+      todoist.tasks.filter(
+        (t) =>
+          !waitingIds.has(t.id) &&
+          (t.section_id == null || t.section_id === todoist.roles.backlog),
+      ),
+    );
+  }, [todoist.tasks, todoist.roles.backlog, waitingTasks]);
   const doneTasks = useMemo(
     () => todoist.tasks.filter((t) => t.section_id === todoist.roles.done),
     [todoist.tasks, todoist.roles.done],
@@ -235,8 +302,11 @@ function useAppValue() {
     completeWithLog,
     trackOcSession,
     unlinkedOcSessions,
+    parkTask,
+    unparkTask,
     focusTasks,
     bufferTasks,
+    waitingTasks,
     backlogTasks,
     doneTasks,
     otherProjects,
