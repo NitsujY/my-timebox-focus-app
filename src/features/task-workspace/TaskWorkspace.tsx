@@ -171,10 +171,10 @@ export function TaskWorkspace({
                   !ws.server ? "bg-zinc-500" : ws.isTargetServerOnline ? "bg-orange-500" : "bg-zinc-600"
                 }`}
               />
-              <span className="max-w-44 truncate sm:max-w-64">
+              <span className="whitespace-nowrap">
                 {!ws.server
                   ? "👤 Human"
-                  : `${ws.server}${ws.repo ? `/${shortRepo(ws.repo)}` : ""}${ws.model ? ` · ${shortModelLabel(ws.model)}` : ""}`}
+                  : `${ws.server}${ws.repo ? `/${shortRepo(ws.repo)}` : ""}${ws.model ? ` · ${shortModelLabel(ws.model, ws.serverModels)}` : ""}`}
               </span>
               <span className="text-[9px] text-zinc-500">{ws.configOpen ? "▲" : "▼"}</span>
             </button>
@@ -182,14 +182,15 @@ export function TaskWorkspace({
             <button
               type="button"
               onClick={ws.toggleNotesOpen}
-              className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 transition-colors ${
+              title="Notes"
+              aria-label="Notes"
+              className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 transition-colors ${
                 ws.notesOpen || wordCount > 0
                   ? "border-orange-500/40 bg-orange-500/10 text-orange-300"
                   : "border-zinc-800 bg-zinc-900/80 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
               }`}
             >
               <span>📝</span>
-              <span className="hidden sm:inline">Notes</span>
               {wordCount > 0 && <span className="text-[10px] text-orange-300/80">{wordCount}w</span>}
             </button>
 
@@ -197,14 +198,14 @@ export function TaskWorkspace({
               type="button"
               onClick={ws.handleCopyContext}
               title="Copy task & OpenCode context"
-              className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 transition-colors ${
+              aria-label="Copy task & OpenCode context"
+              className={`inline-flex items-center rounded-md border px-1.5 py-0.5 transition-colors ${
                 ws.copiedContext
                   ? "border-emerald-500/50 bg-emerald-500/10 text-emerald-300"
                   : "border-zinc-800 bg-zinc-900/80 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
               }`}
             >
               <span>{ws.copiedContext ? "✓" : "📋"}</span>
-              <span className="hidden sm:inline">{ws.copiedContext ? "Copied" : "Context"}</span>
             </button>
 
             <button

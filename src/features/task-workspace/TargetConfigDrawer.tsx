@@ -110,7 +110,7 @@ export function TargetConfigDrawer({
                     ? `Default (${ws.defaultModelObj.name})`
                     : "Default model"
               }
-              className="max-w-52 truncate rounded border border-zinc-800 bg-zinc-950 px-2 py-0.5 font-mono text-[11px] text-zinc-200 outline-none hover:border-zinc-700"
+              className="rounded border border-zinc-800 bg-zinc-950 px-2 py-0.5 font-mono text-[11px] text-zinc-200 outline-none hover:border-zinc-700"
             />
           </div>
         )}

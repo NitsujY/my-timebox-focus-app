@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { SlashCommandMenu } from "../../components/SlashCommandMenu";
 import { useApp } from "../../context/AppContext";
 import { useSlashAutocomplete } from "../../hooks/useSlashAutocomplete";
-import { KNOWN_REPOS, mergeRepos, resolveRepoDir } from "../../lib/opencode";
+import { KNOWN_REPOS, mergeRepos, partitionReposByFavorite, resolveRepoDir } from "../../lib/opencode";
 import { load, save } from "../../lib/storage";
 import { deriveTitleFromPrompt, parseAdd, shortRepo } from "../../lib/todoist/helpers";
 import type { AddExtra } from "../../lib/todoist/types";
@@ -257,7 +257,11 @@ export function TaskComposer({
               userTouchedTargetRef.current = true;
               setPickedServerId(s.id);
               if (pickedRepo && !nextRepos.some((r) => r.label === pickedRepo)) {
-                setPickedRepo(nextRepos[0]?.label ?? "");
+                const { favorites } = partitionReposByFavorite(
+                  nextRepos,
+                  oc.ocConfig.favoriteProjects ?? [],
+                );
+                setPickedRepo(favorites[0]?.label ?? nextRepos[0]?.label ?? "");
               }
             }}
             onSelectRepo={(repoVal) => {

@@ -12,6 +12,7 @@ import {
   loadTaskDraft,
   mergeRepos,
   parseTaskDescription,
+  partitionReposByFavorite,
   pathToRepoLabel,
   resolveRepoDir,
   saveTaskDraft,
@@ -264,8 +265,14 @@ export function useTaskWorkspace(opts: {
     userChangedServerRef.current = true;
     userChangedRepoRef.current = true;
     const s = ocServers.find((x) => x.id === sId);
-    const nextRepos = s?.repos?.length ? s.repos : KNOWN_REPOS;
-    const nextRepo = nextRepos.some((r) => r.label === repo) ? repo : (nextRepos[0]?.label ?? "");
+    const nextRepos = mergeRepos(
+      s?.repos?.length ? s.repos : KNOWN_REPOS,
+      oc.ocProjectsByServer[sId] ?? [],
+    );
+    const { favorites } = partitionReposByFavorite(nextRepos, oc.ocConfig.favoriteProjects ?? []);
+    const nextRepo = nextRepos.some((r) => r.label === repo)
+      ? repo
+      : (favorites[0]?.label ?? nextRepos[0]?.label ?? "");
     setServer(sId);
     setRepo(nextRepo);
     metaLive.current = { ...metaLive.current, server: sId, repo: nextRepo };
