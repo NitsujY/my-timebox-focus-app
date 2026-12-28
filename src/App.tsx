@@ -85,6 +85,7 @@ function AppShell() {
     todoist.sectionList.length > 0 &&
     ROLE_DEF.some(
       (d) =>
+        d.role !== "waiting" &&
         (d.role !== "buffer" || todoist.prefs.bufferOn) &&
         (!todoist.roles[d.role] || !todoist.sectionList.some((s) => s.id === todoist.roles[d.role])),
     );
