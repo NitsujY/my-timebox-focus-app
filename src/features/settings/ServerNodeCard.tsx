@@ -3,7 +3,9 @@ import { ModelSelect } from "../../components/ModelSelect";
 import { useApp } from "../../context/AppContext";
 import {
   DEFAULT_WORKSPACE_DIR,
+  ORCA_LAUNCHER_URL,
   isFavoriteRepo,
+  isOrcaBridgeServer,
   pathToRepoLabel,
   resolveOpenCodeBase,
   shortModelLabel,
@@ -27,13 +29,14 @@ export function ServerNodeCard({
   onRemove: () => void;
   onToggleFavoriteProject: (label: string) => void;
 }) {
-  const { oc } = useApp();
+  const { oc, showToast } = useApp();
   const [newRepoLabel, setNewRepoLabel] = useState("");
   const [newRepoDir, setNewRepoDir] = useState("");
   const [syncing, setSyncing] = useState(false);
 
   const vRes = oc.ocVerifyById[srv.id];
   const isOnline = oc.ocServerOnlineById[srv.id] ?? vRes?.ok ?? false;
+  const isOrca = isOrcaBridgeServer(srv);
   const isDefault = oc.ocConfig.defaultServerId === srv.id;
   const resolvedBase = resolveOpenCodeBase(srv.endpoint);
   const srvRepos = srv.repos ?? [];
@@ -98,6 +101,38 @@ export function ServerNodeCard({
         <p className="rounded border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-[11px] text-zinc-400">
           {vRes.error}
         </p>
+      )}
+
+      {isOrca && !isOnline && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-amber-500/30 bg-amber-950/20 px-3 py-2 text-[11.5px] text-amber-200">
+          <span>Local Orca bridge is offline.</span>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <a
+              href={ORCA_LAUNCHER_URL}
+              onClick={() => {
+                showToast("Launching local Orca bridge…");
+                setTimeout(() => void oc.runVerifyOpenCode(), 2000);
+              }}
+              className="rounded bg-orange-600 px-2.5 py-1 font-medium text-white hover:bg-orange-500"
+            >
+              ▶ Launch Bridge
+            </a>
+            <button
+              type="button"
+              onClick={() => {
+                void navigator.clipboard?.writeText("npm run orca:bridge");
+                showToast("Copied: npm run orca:bridge");
+              }}
+              className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono text-[10.5px] text-zinc-300 hover:text-zinc-100"
+            >
+              Copy command
+            </button>
+          </div>
+          <span className="w-full font-mono text-[10px] text-zinc-400">
+            First time? Run <code>npm run orca:install-launcher</code> once to register{" "}
+            <code>tasktorun-orca://</code>.
+          </span>
+        </div>
       )}
 
       <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-zinc-800/60 bg-zinc-950/60 px-3 py-2 text-[12px]">

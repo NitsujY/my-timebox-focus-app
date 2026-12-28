@@ -105,6 +105,11 @@ export function isLocalLoopbackHttp(url: string): boolean {
   }
 }
 
+export function isOrcaBridgeServer(srv: Pick<OpenCodeServer, "id" | "endpoint">): boolean {
+  const ep = (srv.endpoint || "").toLowerCase();
+  return srv.id.toLowerCase() === "orca" || ep.includes(":49375") || ep.includes("/orca-api");
+}
+
 export function isHomelabEndpoint(url: string): boolean {
   const lower = url.toLowerCase();
   return (
@@ -130,6 +135,9 @@ export function resolveOpenCodeBase(rawEndpoint?: string): string {
   if (staticHttps && clean === "/opencode-homelab-api") {
     return "https://opencode-homelab.taila12039.ts.net/api";
   }
+  if (staticHttps && clean === "/orca-api") {
+    return "http://127.0.0.1:49375/api";
+  }
 
   if (typeof window !== "undefined" && isHomelabEndpoint(clean) && clean.startsWith("http://")) {
     const isLocalVite =
@@ -144,6 +152,7 @@ export function resolveOpenCodeBase(rawEndpoint?: string): string {
   if (
     clean.endsWith("/opencode-api") ||
     clean.endsWith("/opencode-homelab-api") ||
+    clean.endsWith("/orca-api") ||
     clean.endsWith("/api")
   ) {
     return clean;

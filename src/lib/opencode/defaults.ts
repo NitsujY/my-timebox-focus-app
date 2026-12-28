@@ -1,6 +1,18 @@
 import type { OpenCodeConfig, OpenCodeRepo, OpenCodeServer } from "./types.ts";
 
 export const DEFAULT_WORKSPACE_DIR = "/Users/justinyu";
+export const ORCA_BRIDGE_DEFAULT_ENDPOINT = "http://127.0.0.1:49375/api";
+export const ORCA_LAUNCHER_URL = "tasktorun-orca://start";
+
+export const ORCA_DEFAULT_SERVER: OpenCodeServer = {
+  id: "orca",
+  name: "Orca Local (Antigravity)",
+  endpoint: ORCA_BRIDGE_DEFAULT_ENDPOINT,
+  password: "",
+  defaultDir: DEFAULT_WORKSPACE_DIR,
+  repos: [],
+  enabled: true,
+};
 
 export const KNOWN_REPOS: OpenCodeRepo[] = [
   { label: "vyond/devops", dir: "/Users/justinyu/Develop/vyond/devops" },

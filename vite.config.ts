@@ -129,6 +129,13 @@ function opencodeBridgePlugin(): Plugin {
     name: "opencode-local-bridge",
     configureServer(server) {
       server.middlewares.use(
+        "/orca-api",
+        createProxyMiddleware(
+          () => ({ base: "http://127.0.0.1:49375", auth: "" }),
+          { unavailableMsg: "Local Orca bridge not running (run npm run orca:bridge)" },
+        ),
+      );
+      server.middlewares.use(
         "/opencode-homelab-api",
         createProxyMiddleware(resolveHomelab, { preferRequestAuth: true }),
       );

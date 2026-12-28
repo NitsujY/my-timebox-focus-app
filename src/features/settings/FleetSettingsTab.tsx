@@ -3,6 +3,7 @@ import { ModelSelect } from "../../components/ModelSelect";
 import { useApp } from "../../context/AppContext";
 import {
   DEFAULT_WORKSPACE_DIR,
+  ORCA_DEFAULT_SERVER,
   type OpenCodeModelOption,
   type OpenCodeServer,
 } from "../../lib/opencode";
@@ -121,13 +122,26 @@ export function FleetSettingsTab() {
           <h3 className="text-[13px] font-semibold text-zinc-100">
             Execution Servers &amp; Projects ({ocConfig.servers.length})
           </h3>
-          <button
-            type="button"
-            onClick={() => setShowAddServer(true)}
-            className="rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-[12px] text-zinc-300 hover:text-zinc-100"
-          >
-            ＋ Add server
-          </button>
+          <div className="flex items-center gap-1.5">
+            {!ocConfig.servers.some((s) => s.id === "orca") && (
+              <button
+                type="button"
+                onClick={() =>
+                  updateOcConfig({ servers: [...ocConfig.servers, { ...ORCA_DEFAULT_SERVER }] })
+                }
+                className="rounded-md border border-orange-500/40 bg-orange-950/30 px-2.5 py-1 text-[12px] text-orange-300 hover:bg-orange-950/50"
+              >
+                ＋ Add Orca (Antigravity)
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setShowAddServer(true)}
+              className="rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-[12px] text-zinc-300 hover:text-zinc-100"
+            >
+              ＋ Add server
+            </button>
+          </div>
         </div>
 
         <ul className="space-y-3">

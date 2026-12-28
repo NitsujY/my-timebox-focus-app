@@ -17,7 +17,8 @@ const clients = new Map<string, { endpoint: string; password?: string; client: O
 export function clientForEndpoint(id: string, endpoint: string, password?: string) {
   const cached = clients.get(id);
   if (cached && cached.endpoint === endpoint && cached.password === password) return cached.client;
-  const bridge = endpoint === "/opencode-api" || endpoint === "/opencode-homelab-api";
+  const bridge =
+    endpoint === "/opencode-api" || endpoint === "/opencode-homelab-api" || endpoint === "/orca-api";
   const origin = typeof window === "undefined" ? "http://localhost" : window.location.origin;
   const base = new URL(endpoint, bridge ? origin : undefined);
   if (!/^https?:$/.test(base.protocol) || base.username || base.password || base.search || base.hash) {

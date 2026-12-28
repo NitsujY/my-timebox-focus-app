@@ -27,6 +27,7 @@
 - `src/features/` — Feature-sliced UI modules:
   - `focus/`, `backlog/`, `task-workspace/`, `tasks/`, `session/`, `timer/`, `review/`, `analysis/`, `settings/`, `connect/`, `jira/`.
 - `firmware/` — ESP32 companion firmware (`PlatformIO` / `ESP-IDF`). Keep changes isolated from `src/` unless updating the shared USB Serial JSON protocol (`docs/firmware-v2.md`).
+- `scripts/` — Local companion tools (`orca-bridge.mjs`, `install-orca-launcher.sh`) bridging TaskToRun to the local `orca` CLI (`antigravity` / `agy`). Keep aligned with `docs/orca-bridge.md`.
 
 ## Conventions & File-Size Guardrails
 1. **No monolithic files (hard guardrail):** Keep every `.ts`/`.tsx` file focused and **≤ 300–400 lines**. Never pile new components or business logic into `src/App.tsx` or a single god-file. Add new capabilities as isolated feature modules under `src/features/` or domain helpers under `src/lib/`.
