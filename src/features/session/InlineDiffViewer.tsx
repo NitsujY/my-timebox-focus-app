@@ -3,10 +3,8 @@ import type { SessionFileDiff } from "../../lib/opencode";
 
 export function InlineDiffViewer({
   files,
-  onAcceptAndComplete,
 }: {
   files: SessionFileDiff[];
-  onAcceptAndComplete?: () => void;
 }) {
   const [activeIdx, setActiveIdx] = useState(0);
   if (files.length === 0) return null;
@@ -37,15 +35,6 @@ export function InlineDiffViewer({
             </button>
           ))}
         </div>
-        {onAcceptAndComplete && (
-          <button
-            type="button"
-            onClick={onAcceptAndComplete}
-            className="shrink-0 rounded border border-emerald-500/40 bg-emerald-600/20 px-2 py-0.5 font-sans text-[11px] font-medium text-emerald-300 transition-colors hover:bg-emerald-600/30"
-          >
-            ✓ Accept &amp; Mark Done
-          </button>
-        )}
       </div>
 
       <div className="space-y-0.5 overflow-x-auto p-2.5 leading-relaxed">

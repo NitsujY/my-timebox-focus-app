@@ -358,7 +358,7 @@ export function TaskWorkspace({
         )}
 
         {ws.summary?.filesChanged && ws.summary.filesChanged.length > 0 && (
-          <InlineDiffViewer files={ws.summary.filesChanged} onAcceptAndComplete={onComplete} />
+          <InlineDiffViewer files={ws.summary.filesChanged} />
         )}
 
         {ws.queued && !ws.liveSession && (
