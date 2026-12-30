@@ -5,7 +5,6 @@ import { useApp } from "../../context/AppContext";
 import { shortModelLabel, type OpenCodeFileAttachment } from "../../lib/opencode";
 import { fmt, shortRepo } from "../../lib/todoist/helpers";
 import type { Task } from "../../lib/todoist/types";
-import { InlineDiffViewer } from "../session/InlineDiffViewer";
 import { SessionThread } from "../session/SessionThread";
 import { PromptComposerBar } from "./PromptComposerBar";
 import { QueuedBanner } from "./QueuedBanner";
@@ -355,10 +354,6 @@ export function TaskWorkspace({
             permission={ws.liveSession.permission}
             onApprove={(dec) => oc.approvePermission(t, dec)}
           />
-        )}
-
-        {ws.summary?.filesChanged && ws.summary.filesChanged.length > 0 && (
-          <InlineDiffViewer files={ws.summary.filesChanged} />
         )}
 
         {ws.queued && !ws.liveSession && (
