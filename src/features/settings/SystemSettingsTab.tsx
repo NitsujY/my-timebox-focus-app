@@ -29,19 +29,30 @@ export function SystemSettingsTab({ onVerify }: { onVerify: () => void }) {
           {oc.ocConfig.servers.map((s) => {
             const v = oc.ocVerifyById[s.id];
             const online = oc.ocServerOnlineById[s.id] ?? v?.ok ?? false;
+            const isAuthError = !online && v?.errorKind === "auth";
             const models = oc.ocModelsByServer[s.id] ?? [];
             return (
               <div key={s.id} className="flex items-center justify-between p-2.5">
                 <div className="flex items-center gap-2">
                   <span
-                    className={`h-2 w-2 rounded-full ${online ? "bg-emerald-400" : "bg-zinc-600"}`}
+                    className={`h-2 w-2 rounded-full ${
+                      online ? "bg-emerald-400" : isAuthError ? "bg-amber-400" : "bg-zinc-600"
+                    }`}
                   />
                   <span className="text-zinc-200">{s.name}</span>
                   <span className="text-zinc-500">~{s.id}</span>
                 </div>
                 <div className="flex items-center gap-3 text-[11px] text-zinc-400">
                   <span>{models.length} models</span>
-                  <span>{v?.ok ? `${v.latencyMs}ms` : online ? "connected" : "unreachable"}</span>
+                  <span className={isAuthError ? "text-amber-400" : ""}>
+                    {v?.ok
+                      ? `${v.latencyMs}ms`
+                      : online
+                        ? "connected"
+                        : isAuthError
+                          ? "auth failed (401)"
+                          : "unreachable"}
+                  </span>
                 </div>
               </div>
             );

@@ -57,6 +57,7 @@ export type OpenCodeVerifyResult = {
   activeCount: number;
   latencyMs: number;
   error?: string;
+  errorKind?: "auth" | "connection" | "mixed_content" | "http";
   checkedAt: number;
 };
 

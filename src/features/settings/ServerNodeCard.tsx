@@ -36,6 +36,7 @@ export function ServerNodeCard({
 
   const vRes = oc.ocVerifyById[srv.id];
   const isOnline = oc.ocServerOnlineById[srv.id] ?? vRes?.ok ?? false;
+  const isAuthError = !isOnline && vRes?.errorKind === "auth";
   const isOrca = isOrcaBridgeServer(srv);
   const isDefault = oc.ocConfig.defaultServerId === srv.id;
   const resolvedBase = resolveOpenCodeBase(srv.endpoint);
@@ -53,7 +54,9 @@ export function ServerNodeCard({
                 ? "bg-orange-400 animate-ping"
                 : isOnline
                   ? "bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.4)]"
-                  : "bg-zinc-600"
+                  : isAuthError
+                    ? "bg-amber-400"
+                    : "bg-zinc-600"
             }`}
           />
           <span className="font-semibold text-zinc-100">{srv.name}</span>
@@ -74,12 +77,18 @@ export function ServerNodeCard({
         </div>
 
         <div className="flex items-center gap-2.5 text-[12px]">
-          <span className={`font-mono text-[11px] ${vRes?.ok ? "text-emerald-400" : "text-zinc-500"}`}>
+          <span
+            className={`font-mono text-[11px] ${
+              vRes?.ok ? "text-emerald-400" : isAuthError ? "text-amber-400" : "text-zinc-500"
+            }`}
+          >
             {vRes?.ok
               ? `${vRes.latencyMs}ms · ${vRes.sessionCount} active ses`
               : isOnline
                 ? "online"
-                : "offline"}
+                : isAuthError
+                  ? "auth failed (401)"
+                  : "offline"}
           </span>
           <button
             type="button"
@@ -98,9 +107,37 @@ export function ServerNodeCard({
       </div>
 
       {vRes && !vRes.ok && vRes.error && (
-        <p className="rounded border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-[11px] text-zinc-400">
-          {vRes.error}
-        </p>
+        <div
+          className={`flex flex-wrap items-center justify-between gap-2 rounded border px-2.5 py-1.5 text-[11px] ${
+            vRes.errorKind === "auth"
+              ? "border-amber-500/30 bg-amber-950/20 text-amber-200"
+              : "border-zinc-800 bg-zinc-950 text-zinc-400"
+          }`}
+        >
+          <span className="font-mono">
+            <strong className="mr-1.5">
+              {vRes.errorKind === "auth"
+                ? "[Auth issue]"
+                : vRes.errorKind === "mixed_content"
+                  ? "[Mixed content]"
+                  : vRes.errorKind === "http"
+                    ? "[HTTP error]"
+                    : "[Connection issue]"}
+            </strong>
+            {vRes.errorKind === "auth"
+              ? "Server is reachable, but Basic Auth password is missing or invalid."
+              : vRes.error}
+          </span>
+          {vRes.errorKind === "auth" && !isEditing && (
+            <button
+              type="button"
+              onClick={onToggleEdit}
+              className="rounded border border-amber-500/40 bg-amber-950/40 px-2 py-0.5 text-[10.5px] font-medium text-amber-200 hover:bg-amber-900/40"
+            >
+              Set password
+            </button>
+          )}
+        </div>
       )}
 
       {isOrca && !isOnline && (
@@ -249,6 +286,26 @@ export function ServerNodeCard({
               value={srv.password ?? ""}
               onChange={(e) => onUpdateField({ password: e.target.value.trim() })}
             />
+            <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 rounded border border-zinc-800/80 bg-zinc-950/70 px-2.5 py-1.5 font-mono text-[10.5px] text-zinc-400">
+              <span className="truncate">
+                jq -r &apos;.password&apos; ~/.config/opencode/service.json | pbcopy
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  const cmd = "jq -r '.password' ~/.config/opencode/service.json | pbcopy";
+                  void navigator.clipboard?.writeText(cmd);
+                  showToast("Copied password command");
+                }}
+                className="shrink-0 rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 text-[10px] text-zinc-300 hover:text-zinc-100"
+              >
+                Copy
+              </button>
+            </div>
+            <p className="mt-1 text-[10.5px] text-zinc-500">
+              For standalone <code className="font-mono text-zinc-400">opencode serve</code>, check
+              the printed password or your <code className="font-mono text-zinc-400">OPENCODE_PASSWORD</code> env var.
+            </p>
           </div>
 
           <div className="space-y-1.5 pt-1">

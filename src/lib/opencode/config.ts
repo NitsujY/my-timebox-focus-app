@@ -210,6 +210,7 @@ export async function verifyServerConnection(srv: OpenCodeServer): Promise<OpenC
       latencyMs: 0,
       error:
         "Blocked by browser Mixed Content (non-loopback HTTP endpoint requires https:// e.g. Tailscale Serve / Cloudflare Tunnel, or open app via http://).",
+      errorKind: "mixed_content",
       checkedAt: Date.now(),
     };
   }
@@ -235,6 +236,12 @@ export async function verifyServerConnection(srv: OpenCodeServer): Promise<OpenC
   } catch (error) {
     const e = unwrapClientError(error);
     const latencyMs = Math.max(1, Math.round(performance.now() - start));
+    const errorKind: OpenCodeVerifyResult["errorKind"] =
+      e instanceof OpenCodeHttpError
+        ? e.status === 401 || e.status === 403
+          ? "auth"
+          : "http"
+        : "connection";
     return {
       serverId: srv.id,
       serverName: srv.name,
@@ -247,6 +254,7 @@ export async function verifyServerConnection(srv: OpenCodeServer): Promise<OpenC
         e instanceof OpenCodeHttpError
           ? e.message
           : `Cannot reach OpenCode. Check the endpoint, browser local network permission and OpenCode CORS for ${typeof window === "undefined" ? "the app origin" : window.location.origin}.`,
+      errorKind,
       checkedAt: Date.now(),
     };
   }
