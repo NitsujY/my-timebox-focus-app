@@ -2,244 +2,346 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>ESP 480×320 UI preview</title>
+<title>ESP32 TaskToRun Cockpit Companion v3 — 480×320 Preview</title>
 <style>
-  /* Exact ILI9488 resolution. Zoom browser until the frame is ~3.5" wide on screen
-     to judge physical readability. Theme mirrors the web app: zinc dark + orange-500. */
-  body { background: #222; display: grid; place-items: center; min-height: 100vh; margin: 0; }
-  #screen { width: 480px; height: 320px; background: #09090b; color: #f4f4f5;
-            font-family: Inter, system-ui, sans-serif; display: flex; flex-direction: column;
-            box-shadow: 0 0 0 2px #444; overflow: hidden; }
-  #top { display: flex; align-items: baseline; justify-content: space-between;
-         padding: 12px 18px 4px; }
-  #date { cursor: pointer; }  /* tap date = project picker */
-  #clock { font-size: 38px; font-weight: 700; letter-spacing: 2px; font-variant-numeric: tabular-nums; }
-  #date { font-size: 16px; color: #71717a; }
-  #label { font-size: 13px; letter-spacing: 3px; color: #71717a; padding: 4px 18px 4px; }
-  #tasks { flex: 1; display: flex; flex-direction: column; gap: 8px; padding: 0 12px 8px; }
-  .task { flex: 1; display: flex; align-items: center; gap: 12px; background: #18181b;
-          border: 2px solid #27272a; border-radius: 10px; padding: 0 14px; cursor: pointer;
-          user-select: none; min-height: 0; }
-  .task.sel { border-color: #f97316; }
-  .task.dim { opacity: 0.3; }
-  .box { width: 22px; height: 22px; border: 2px solid #52525b; border-radius: 6px; flex: none; }
-  .task.sel .box { background: #f97316; border-color: #f97316; }
-  .title { font-size: 20px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .dur { margin-left: auto; font-size: 15px; color: #71717a; flex: none; }
-  .chip { background: #27272a; color: #a1a1aa; border: 1px solid #3f3f46; border-radius: 999px;
-          font-size: 14px; padding: 6px 10px; cursor: pointer; user-select: none; }
-  .chip.on { background: #f97316; border-color: #f97316; color: #09090b; font-weight: 600; }
-  #hint { font-size: 12px; color: #52525b; text-align: center; padding-bottom: 6px; }
-  /* chips bar replaces the hint when a task is selected; ← is the on-screen back */
-  #chipsbar { display: none; align-items: center; gap: 6px; padding: 0 12px 8px; }
-  .back { background: none; border: 1px solid #3f3f46; border-radius: 8px; color: #a1a1aa;
-          font-size: 16px; padding: 4px 10px; cursor: pointer; flex: none; }
-  /* timer action buttons (no Esc key on device) */
-  #tBtns { display: flex; gap: 10px; margin-top: 10px; }
-  .tbtn { background: #27272a; color: #f4f4f5; border: 1px solid #3f3f46; border-radius: 10px;
-          font-size: 15px; padding: 8px 16px; cursor: pointer; }
-  .tbtn.primary { background: #f97316; border-color: #f97316; color: #09090b; font-weight: 600; }
-  /* ---- timer screen ---- */
-  #timer { display: none; flex-direction: column; align-items: center; justify-content: center;
-           width: 480px; height: 320px; background: #09090b; color: #f4f4f5;
-           font-family: Inter, system-ui, sans-serif; cursor: pointer; user-select: none;
-           box-shadow: 0 0 0 2px #444; }
-  #ring { width: 190px; height: 190px; border-radius: 50%; display: grid; place-items: center;
-          background: conic-gradient(#f97316 0deg, #27272a 0deg); }
-  #ringInner { width: 166px; height: 166px; border-radius: 50%; background: #09090b;
-               display: grid; place-items: center; }
-  #remain { font-size: 56px; font-weight: 700; font-variant-numeric: tabular-nums; }
-  #remain.paused { color: #f97316; }
-  #tTitle { font-size: 16px; color: #a1a1aa; max-width: 400px; margin-top: 14px;
-            white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  #tHint { font-size: 12px; color: #52525b; margin-top: 8px; }
-  /* ---- project picker (tap date on list screen) ---- */
-  #picker { display: none; flex-direction: column; width: 480px; height: 320px;
-            background: #09090b; color: #f4f4f5; font-family: Inter, system-ui, sans-serif;
-            box-shadow: 0 0 0 2px #444; }
-  #projList { flex: 1; display: flex; flex-direction: column; gap: 8px; padding: 0 12px 8px; }
-  .proj { flex: 1; display: flex; align-items: center; background: #18181b;
-          border: 2px solid #27272a; border-radius: 10px; padding: 0 14px;
-          font-size: 20px; cursor: pointer; user-select: none; min-height: 0; }
-  .proj.cur { border-color: #f97316; }
+  :root {
+    --bg: #09090b;
+    --card: #141418;
+    --border: #2d2d34;
+    --text: #f4f4f5;
+    --muted: #82828e;
+    --dim: #52525b;
+    --accent: #f97316;
+    --accent-bg: #2a1206;
+    --sky: #38bdf8;
+    --sky-bg: #081e2c;
+    --green: #34d399;
+    --green-bg: #07241a;
+    --red: #f87171;
+    --red-bg: #2c0c0e;
+  }
+  * { box-sizing: border-box; }
+  body {
+    background: #18181b;
+    color: var(--text);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 16px;
+    min-height: 100vh;
+    margin: 0;
+    padding: 20px;
+  }
+  .controls {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .controls button {
+    background: #27272a;
+    color: #d4d4d8;
+    border: 1px solid #3f3f46;
+    border-radius: 6px;
+    padding: 6px 12px;
+    font: inherit;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .controls button.active {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #09090b;
+    font-weight: 700;
+  }
+  .frame {
+    width: 480px;
+    height: 320px;
+    background: var(--bg);
+    border: 2px solid #3f3f46;
+    border-radius: 6px;
+    overflow: hidden;
+    position: relative;
+    user-select: none;
+    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.6);
+  }
+  .screen { display: none; width: 480px; height: 320px; position: relative; }
+  .screen.active { display: block; }
+
+  /* HUD */
+  .hud-top {
+    height: 38px;
+    padding: 0 14px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    border-bottom: 1px solid var(--border);
+    font-size: 14px;
+    font-weight: 700;
+  }
+  .hud-top .brand { color: var(--muted); }
+  .hud-top .focus { color: var(--text); margin-left: 16px; }
+  .lanes {
+    display: grid;
+    grid-template-columns: repeat(3, 146px);
+    gap: 9px;
+    padding: 10px 12px 0;
+  }
+  .lane {
+    height: 128px;
+    border-radius: 10px;
+    border: 2px solid var(--border);
+    background: var(--card);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+  .lane .num { font-size: 56px; line-height: 1; font-weight: 800; }
+  .lane .lbl { font-size: 13px; margin-top: 10px; font-weight: 700; letter-spacing: 0.5px; }
+  .lane.needs { border-color: var(--accent); background: var(--accent-bg); }
+  .lane.needs .num { color: var(--accent); }
+  .lane.running { border-color: var(--sky); background: var(--sky-bg); }
+  .lane.running .num { color: var(--sky); }
+  .lane.review { border-color: var(--green); background: var(--green-bg); }
+  .lane.review .num { color: var(--green); }
+
+  .sel-strip {
+    margin: 10px 12px 0;
+    height: 42px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--card);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 0 12px;
+    font-size: 13px;
+  }
+  .dot { width: 10px; height: 10px; border-radius: 50%; flex: none; }
+  .actions {
+    display: grid;
+    grid-template-columns: 222px 222px;
+    gap: 12px;
+    padding: 10px 12px 0;
+  }
+  .act-btn {
+    height: 48px;
+    border-radius: 8px;
+    display: grid;
+    place-items: center;
+    font-size: 13px;
+    font-weight: 700;
+    cursor: pointer;
+  }
+  .act-run { background: var(--accent-bg); border: 1.5px solid var(--accent); color: var(--accent); }
+  .act-stop { background: var(--red-bg); border: 1.5px solid var(--red); color: var(--red); }
+
+  .fleet {
+    position: absolute;
+    bottom: 6px;
+    left: 16px;
+    right: 16px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .fleet-srvs { display: flex; gap: 14px; align-items: center; }
+  .fleet-item { display: inline-flex; align-items: center; gap: 5px; }
+  .sdot { width: 8px; height: 8px; border-radius: 50%; }
+
+  /* PERMISSION DECK */
+  .perm-head {
+    height: 42px;
+    background: var(--accent-bg);
+    border-bottom: 1.5px solid var(--accent);
+    padding: 0 14px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 14px;
+    font-weight: 700;
+  }
+  .perm-body { padding: 10px 14px 0; }
+  .perm-task { font-size: 13px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .perm-act { font-size: 22px; font-weight: 800; margin-top: 6px; }
+  .perm-res {
+    margin-top: 8px;
+    height: 76px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--card);
+    padding: 10px 12px;
+    font-size: 13px;
+    line-height: 1.45;
+    overflow: hidden;
+  }
+  .perm-btns {
+    display: grid;
+    grid-template-columns: repeat(3, 146px);
+    gap: 9px;
+    padding: 14px 12px 0;
+  }
+  .pbtn {
+    height: 90px;
+    border-radius: 10px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    cursor: pointer;
+  }
+  .pbtn b { font-size: 16px; }
+  .pbtn small { font-size: 11px; color: var(--muted); }
+  .pbtn.once { background: var(--green-bg); border: 2px solid var(--green); color: var(--green); }
+  .pbtn.always { background: var(--accent-bg); border: 2px solid var(--accent); color: var(--accent); }
+  .pbtn.reject { background: var(--red-bg); border: 2px solid var(--red); color: var(--red); }
+
+  /* TIMER */
+  .timer-wrap {
+    height: 320px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: space-between;
+    padding: 32px 20px 18px;
+  }
+  .timer-digits { font-size: 96px; font-weight: 800; letter-spacing: 2px; line-height: 1; }
+  .timer-hints { width: 100%; display: flex; justify-content: space-around; font-size: 11px; color: var(--dim); }
+
+  /* IDLE */
+  .idle-wrap {
+    height: 320px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+  }
+  .idle-clock { font-size: 68px; font-weight: 800; letter-spacing: 2px; }
+  .idle-date { font-size: 16px; color: var(--muted); margin-top: 8px; }
+  .idle-sub { position: absolute; bottom: 16px; font-size: 11px; color: var(--dim); }
+
+  #log {
+    font-size: 12px;
+    color: #a1a1aa;
+    height: 18px;
+  }
 </style>
 </head>
 <body>
-<div id="screen">
-  <div id="top">
-    <div id="clock">--:--</div>
-    <div id="date"></div>
+  <div class="controls">
+    <button class="active" onclick="show('hud', this)">1. Agent Fleet HUD</button>
+    <button onclick="show('perm', this)">2. Permission Deck</button>
+    <button onclick="show('timer', this)">3. Countdown Timer</button>
+    <button onclick="show('idle', this)">4. Idle Clock</button>
   </div>
-  <div id="label">FOCUS — pick a task</div>
-  <div id="tasks"></div>
-  <div id="chipsbar"></div>
-  <div id="hint">tap a task to focus · tap clock = projects</div>
-</div>
-<div id="timer">
-  <div id="ring"><div id="ringInner"><div id="remain">25:00</div></div></div>
-  <div id="tTitle"></div>
-  <div id="tBtns">
-    <button class="tbtn" id="tPlus">+5 min</button>
-    <button class="tbtn primary" id="tLog">✓ Log &amp; exit</button>
+
+  <div class="frame">
+    <!-- 1. HUD -->
+    <div id="scr-hud" class="screen active">
+      <div class="hud-top">
+        <div><span class="brand">TASKTORUN</span><span class="focus">FOCUS 3/3</span></div>
+        <span>14:32</span>
+      </div>
+      <div class="lanes">
+        <div class="lane needs" onclick="emit('EVT focus:needs')">
+          <div class="num">1</div>
+          <div class="lbl">NEEDS YOU</div>
+        </div>
+        <div class="lane running" onclick="emit('EVT focus:running')">
+          <div class="num">2</div>
+          <div class="lbl">RUNNING</div>
+        </div>
+        <div class="lane review" onclick="emit('EVT focus:review')">
+          <div class="num">1</div>
+          <div class="lbl">REVIEW</div>
+        </div>
+      </div>
+      <div class="sel-strip">
+        <span class="dot" style="background: var(--sky)"></span>
+        <span style="color: var(--muted)">[devbox]</span>
+        <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Fix OAuth refresh race condition</span>
+      </div>
+      <div class="actions">
+        <div class="act-btn act-run" onclick="emit('EVT runqueue')">&gt; RUN QUEUE (2)</div>
+        <div class="act-btn act-stop" onclick="emit('EVT stop')">HOLD: STOP AGENT</div>
+      </div>
+      <div class="fleet">
+        <div class="fleet-srvs">
+          <span class="fleet-item"><span class="sdot" style="background:var(--green)"></span>local</span>
+          <span class="fleet-item"><span class="sdot" style="background:var(--green)"></span>devbox</span>
+          <span class="fleet-item"><span class="sdot" style="background:var(--red)"></span>homelab</span>
+        </div>
+        <span>☾ 5m</span>
+      </div>
+    </div>
+
+    <!-- 2. PERMISSION DECK -->
+    <div id="scr-perm" class="screen">
+      <div class="perm-head">
+        <div>
+          <span style="color:var(--accent)">! PERMISSION</span>
+          <span style="margin-left:14px">[devbox]</span>
+        </div>
+        <span>14:32</span>
+      </div>
+      <div class="perm-body">
+        <div class="perm-task">Fix OAuth refresh race condition</div>
+        <div class="perm-act">Allow bash</div>
+        <div class="perm-res">npm test -- tests/opencode-workflow.test.mjs &amp;&amp; npm run build</div>
+      </div>
+      <div class="perm-btns">
+        <div class="pbtn once" onclick="emit('EVT perm:perm_123:once')">
+          <b>ALLOW</b><small>tap = once</small>
+        </div>
+        <div class="pbtn always" onclick="emit('EVT perm:perm_123:always')">
+          <b>ALWAYS</b><small>hold 0.7s</small>
+        </div>
+        <div class="pbtn reject" onclick="emit('EVT perm:perm_123:reject')">
+          <b>REJECT</b><small>hold 0.7s</small>
+        </div>
+      </div>
+    </div>
+
+    <!-- 3. TIMER -->
+    <div id="scr-timer" class="screen">
+      <div class="timer-wrap">
+        <div style="font-size:15px;color:var(--muted)">Fix OAuth refresh race condition</div>
+        <div class="timer-digits">24:18</div>
+        <div class="timer-hints">
+          <span>hold = log &amp; stop</span>
+          <span>tap +5 / hold = done</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- 4. IDLE -->
+    <div id="scr-idle" class="screen">
+      <div class="idle-wrap">
+        <div class="idle-clock">14:32</div>
+        <div class="idle-date">Wed Dec 30</div>
+        <div class="idle-sub">waiting for TaskToRun cockpit...</div>
+      </div>
+    </div>
   </div>
-  <div id="tHint">tap background = pause/resume</div>
-</div>
-<div id="picker">
-  <div id="label">PICK A PROJECT</div>
-  <div id="projList"></div>
-  <div id="chipsbar2" style="display:flex;align-items:center;gap:6px;padding:0 12px 8px;">
-    <button class="back" id="pBack">←</button>
-  </div>
-</div>
+
+  <div id="log">Tap any button on the 480×320 preview to inspect the emitted USB serial EVT line.</div>
+
 <script>
-  // ponytail: mock data — firmware will replace this with Todoist /api/v1/tasks (section = Focus)
-  const tasks = [
-    { title: "Write launch announcement", dur: "25m" },
-    { title: "Review PR #42", dur: "15m" },
-    { title: "Fix VPN config on laptop", dur: "25m" },
-  ];
-
-  // same duration chips as the web app
-  const DURATIONS = [5, 10, 15, 25, 50, 90];
-
-  // ponytail: mock data — firmware fetches GET /api/v1/projects (first 5, no scroll)
-  const projects = ["Inbox", "Timebox Focus", "Side Quests"];
-  let curProject = 1;
-  const pickerEl = document.getElementById("picker"),
-        projList = document.getElementById("projList");
-  projects.forEach((name, i) => {
-    const row = document.createElement("div");
-    row.className = "proj" + (i === curProject ? " cur" : "");
-    row.textContent = name;
-    row.onclick = () => {
-      curProject = i;
-      [...projList.children].forEach((r, j) => r.classList.toggle("cur", j === i));
-      closePicker();  // firmware: saves to flash, re-syncs, back to list
-    };
-    projList.appendChild(row);
-  });
-  function openPicker() {
-    main.style.display = "none";
-    pickerEl.style.display = "flex";
+  function show(id, btn) {
+    document.querySelectorAll('.screen').forEach(el => el.classList.remove('active'));
+    document.getElementById('scr-' + id).classList.add('active');
+    document.querySelectorAll('.controls button').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
   }
-  function closePicker() {
-    pickerEl.style.display = "none";
-    main.style.display = "flex";
+  function emit(line) {
+    document.getElementById('log').textContent = 'Serial TX → ' + line;
   }
-  document.getElementById("date").onclick = openPicker;
-  document.getElementById("pBack").onclick = closePicker;
-
-  const el = document.getElementById("tasks");
-  const chipsbar = document.getElementById("chipsbar");
-  const hint = document.getElementById("hint");
-  let selIdx = -1, minutes = 25;
-
-  tasks.forEach((t, i) => {
-    const row = document.createElement("div");
-    row.className = "task";
-    row.innerHTML = `<div class="box"></div><div class="title">${t.title}</div><div class="dur">${t.dur}</div>`;
-    row.onclick = () => {
-      if (selIdx === i) return startTimer(t);   // tap selected task again = start
-      selIdx = i;
-      minutes = parseInt(t.dur);   // pre-fill with task's planned duration
-      [...el.children].forEach((r, j) => {
-        r.classList.toggle("sel", j === i);
-        r.classList.toggle("dim", j !== i);
-      });
-      renderChips();
-    };
-    el.appendChild(row);
-  });
-
-  function renderChips() {
-    hint.style.display = "none";
-    chipsbar.style.display = "flex";
-    chipsbar.innerHTML = "";
-    const back = document.createElement("button");
-    back.className = "back";
-    back.textContent = "←";
-    back.onclick = clearSel;
-    chipsbar.appendChild(back);
-    DURATIONS.forEach(m => {
-      const c = document.createElement("div");
-      c.className = "chip" + (m === minutes ? " on" : "");
-      c.textContent = m + "m";
-      c.onclick = () => { minutes = m; renderChips(); };
-      chipsbar.appendChild(c);
-    });
-  }
-
-  function clearSel() {
-    selIdx = -1;
-    [...el.children].forEach(r => r.classList.remove("sel", "dim"));
-    chipsbar.style.display = "none";
-    hint.style.display = "";
-  }
-
-  // ---- timer ----
-  let total = 0, left = 0, paused = false;
-  const main = document.getElementById("screen"),
-        timerEl = document.getElementById("timer"),
-        remain = document.getElementById("remain"),
-        ring = document.getElementById("ring");
-
-  function startTimer(t) {
-    total = left = minutes * 60;
-    paused = false;
-    document.getElementById("tTitle").textContent = t.title;
-    main.style.display = "none";
-    timerEl.style.display = "flex";
-    render();
-  }
-
-  function exitTimer() {
-    timerEl.style.display = "none";
-    main.style.display = "flex";
-    clearSel();
-  }
-
-  document.getElementById("tPlus").onclick = e => {
-    e.stopPropagation();
-    total += 300; left += 300;
-    render();
-  };
-  document.getElementById("tLog").onclick = e => {
-    e.stopPropagation();
-    // ponytail: mock — firmware will POST a session log / complete the Todoist task here
-    exitTimer();
-  };
-
-  function render() {
-    const m = Math.floor(left / 60), s = left % 60;
-    remain.textContent = m + ":" + String(s).padStart(2, "0");
-    remain.classList.toggle("paused", paused);
-    ring.style.background =
-      `conic-gradient(#f97316 ${(1 - left / total) * 360}deg, #27272a 0deg)`;
-  }
-
-  timerEl.onclick = () => { paused = !paused; render(); };
-  document.onkeydown = e => {   // keyboard only for browser preview; device uses ← buttons
-    if (e.key !== "Escape") return;
-    if (pickerEl.style.display === "flex") closePicker();
-    else if (timerEl.style.display === "flex") exitTimer();
-    else clearSel();
-  };
-
-  setInterval(() => {
-    if (timerEl.style.display !== "flex" || paused) return;
-    if (left > 0) { left--; render(); }
-    else { remain.textContent = "0:00"; ring.style.background = "#f97316"; }  // ponytail: solid orange instead of buzzer
-  }, 1000);
-
-  function tick() {
-    const d = new Date();
-    document.getElementById("clock").textContent =
-      String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0");
-    document.getElementById("date").textContent =
-      d.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
-  }
-  tick();
-  setInterval(tick, 1000);
 </script>
 </body>
 </html>

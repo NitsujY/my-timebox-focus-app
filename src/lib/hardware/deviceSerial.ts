@@ -6,11 +6,18 @@
 // (tasktorun.online). Chrome/Edge only (Safari/Firefox have no Web Serial).
 //
 // Fire-and-forget: if the device is unplugged or the user never picks its
-// port in the browser dialog, the timer behaves exactly as before and the
-// display just stays idle. The whole bridge is inert while disabled
-// (Settings → ESP32 companion display).
+// port in the browser dialog, the app behaves exactly as before and the
+// display stays on its idle clock. The whole bridge is inert while disabled
+// (Settings → Hardware & Sync → ESP32 Companion Desk Display).
 
-export type DeviceEvent = { type: "extend" | "logstop" | "complete"; minutes?: number; session?: string };
+import {
+  parseDeviceEventLine,
+  sanitizeDeviceText,
+  type DeviceEvent,
+  type DeviceHudPayload,
+} from "./cockpitProtocol.ts";
+
+export type { DeviceEvent, DeviceHudPayload };
 
 // Minimal Web Serial typings.
 interface SerialPortLike {
@@ -35,17 +42,62 @@ let paused = false; // mirrors the app's pause; rides every state line so the 10
 let port: SerialPortLike | null = null;
 let writer: WritableStreamDefaultWriter<Uint8Array> | null = null;
 let connecting: Promise<void> | null = null;
-const eventQueue: DeviceEvent[] = []; // drained by deviceEvents()
+const timerEventQueue: DeviceEvent[] = []; // drained by deviceEvents() for TimerView
+const eventListeners = new Set<(e: DeviceEvent) => void>();
+const statusListeners = new Set<(connected: boolean) => void>();
 
 const enc = new TextEncoder();
+
+function emitStatus(connected: boolean) {
+  for (const fn of statusListeners) {
+    try {
+      fn(connected);
+    } catch {
+      /* ignore listener errors */
+    }
+  }
+}
+
+function emitEvent(evt: DeviceEvent) {
+  if (evt.type === "extend" || evt.type === "logstop" || evt.type === "complete") {
+    timerEventQueue.push(evt);
+  }
+  for (const fn of eventListeners) {
+    try {
+      fn(evt);
+    } catch {
+      /* ignore listener errors */
+    }
+  }
+}
 
 export function deviceSerialSupported(): boolean {
   return !!nav2.serial;
 }
 
+export function deviceIsConnected(): boolean {
+  return Boolean(port && writer);
+}
+
+export function onDeviceStatus(fn: (connected: boolean) => void): () => void {
+  statusListeners.add(fn);
+  return () => {
+    statusListeners.delete(fn);
+  };
+}
+
+export function onDeviceEvent(fn: (e: DeviceEvent) => void): () => void {
+  eventListeners.add(fn);
+  return () => {
+    eventListeners.delete(fn);
+  };
+}
+
 // After the one-time grant, Chrome fires "connect" for a replugged granted
 // port with no gesture needed — reconnect silently in the background.
-nav2.serial?.addEventListener("connect", () => { if (enabled) void ensure(false); });
+nav2.serial?.addEventListener("connect", () => {
+  if (enabled) void ensure(false);
+});
 
 // device → app: the firmware logs freely; only "EVT <name>" lines are events.
 async function readLoop(p: SerialPortLike, r: ReadableStreamDefaultReader<Uint8Array>) {
@@ -56,51 +108,61 @@ async function readLoop(p: SerialPortLike, r: ReadableStreamDefaultReader<Uint8A
       const { value, done } = await r.read();
       if (done) break;
       buf += dec.decode(value, { stream: true });
-      let i;
+      let i: number;
       while ((i = buf.indexOf("\n")) >= 0) {
         const line = buf.slice(0, i).trim();
         buf = buf.slice(i + 1);
-        if (line === "EVT extend") eventQueue.push({ type: "extend", minutes: 5, session });
-        else if (line === "EVT logstop") eventQueue.push({ type: "logstop", session });
-        else if (line === "EVT complete") eventQueue.push({ type: "complete", session });
+        const evt = parseDeviceEventLine(line, session);
+        if (evt) emitEvent(evt);
       }
     }
   } catch {
     // unplugged mid-read — the next write reconnects
   } finally {
     r.releaseLock();
-    if (port === p) { port = null; writer = null; }
+    if (port === p) {
+      port = null;
+      writer = null;
+      emitStatus(false);
+    }
   }
 }
 
 // Open the port and push the time — the device may have no NTP if WiFi is
-// down; we are its backup clock. allowPicker: only deviceSetEnabled(true)
-// (the Settings toggle's click) may pop the port dialog, and only once per
-// origin; every other path silently uses a previously-granted port or fails
-// quietly — requestPort() outside a user gesture would throw anyway.
-async function ensure(allowPicker: boolean): Promise<boolean> {
+// down; we are its backup clock. allowPicker: only user-gestured actions
+// (Settings toggle / Reconnect button) may pop the port dialog.
+async function ensure(allowPicker: boolean, forcePicker = false): Promise<boolean> {
   if (!enabled || !deviceSerialSupported()) return false;
-  if (port && writer) return true;
-  if (connecting) return connecting.then(() => !!(port && writer));
+  if (!forcePicker && port && writer) return true;
+  if (connecting) return connecting.then(() => Boolean(port && writer));
   connecting = (async () => {
     try {
-      const granted = await nav2.serial!.getPorts();
-      port = granted[0] ?? (allowPicker
-        ? await nav2.serial!.requestPort({ filters: [{ usbVendorId: 0x1a86 }] }) // CH343 (WCH)
-        : null);
-      if (!port) return;
-      await port.open({ baudRate: 115200 });
-      writer = port.writable!.getWriter();
-      void readLoop(port, port.readable!.getReader());
-      await write({ time: Math.floor(Date.now() / 1000) });
+      const granted = forcePicker ? [] : await nav2.serial!.getPorts();
+      const nextPort =
+        granted[0] ??
+        (allowPicker
+          ? await nav2.serial!.requestPort({ filters: [{ usbVendorId: 0x1a86 }] }) // CH343 (WCH)
+          : null);
+      if (!nextPort) return;
+      if (nextPort !== port) {
+        port = nextPort;
+        await port.open({ baudRate: 115200 });
+        writer = port.writable!.getWriter();
+        void readLoop(port, port.readable!.getReader());
+        await write({ time: Math.floor(Date.now() / 1000) });
+        emitStatus(true);
+      }
     } catch {
       // user cancelled the picker, device unplugged, etc. — fine
-      port = null; writer = null;
+      if (!writer) {
+        port = null;
+        emitStatus(false);
+      }
     } finally {
       connecting = null;
     }
   })();
-  return connecting.then(() => !!(port && writer));
+  return connecting.then(() => Boolean(port && writer));
 }
 
 async function write(body: object): Promise<void> {
@@ -108,7 +170,9 @@ async function write(body: object): Promise<void> {
   try {
     await writer.write(enc.encode(JSON.stringify(body) + "\n"));
   } catch {
-    port = null; writer = null; // dropped mid-write; reconnect next time
+    port = null;
+    writer = null; // dropped mid-write; reconnect next time
+    emitStatus(false);
   }
 }
 
@@ -116,26 +180,39 @@ async function write(body: object): Promise<void> {
 // The bare {} stop line is exempt: {} must stay empty so the device reads it
 // as "session over" instead of a clock sync.
 async function writeState(body: object): Promise<void> {
-  if (!(await ensure(false))) return; // never pop the picker from timer paths
+  if (!(await ensure(false))) return; // never pop the picker from background paths
   await write(Object.keys(body).length ? { time: Math.floor(Date.now() / 1000), ...body } : body);
 }
 
 export function deviceSetEnabled(on: boolean) {
   enabled = on;
-  if (!on) { deviceStop(); return; }
-  // The one and only picker: App.tsx calls this from an effect, but the
-  // Settings toggle's click leaves transient activation active (~5s), so the
-  // picker is allowed. On plain page load there is no activation — skip the
-  // picker (it would throw) and just reconnect a granted port silently.
-  const gestured = !!(navigator as Navigator & { userActivation?: { isActive: boolean } }).userActivation?.isActive;
+  if (!on) {
+    deviceStop();
+    if (writer) void write({ type: "hud", off: true });
+    return;
+  }
+  const gestured = !!(navigator as Navigator & { userActivation?: { isActive: boolean } })
+    .userActivation?.isActive;
   void ensure(gestured);
+}
+
+/** Explicit user-triggered connect/picker from Settings → Hardware & Sync. */
+export async function deviceReconnect(): Promise<boolean> {
+  if (!enabled || !deviceSerialSupported()) return false;
+  return ensure(true, !deviceIsConnected());
+}
+
+/** Push Agent Fleet HUD + optional Permission Deck state over USB serial (v3). */
+export function deviceSendHud(payload: DeviceHudPayload) {
+  if (!enabled) return;
+  void writeState({ type: "hud", ...payload });
 }
 
 export function deviceStart(task: { id: string; content: string }, minutes: number, endMs: number) {
   if (!enabled) return;
   session = `${Date.now()}`;
   paused = false;
-  current = { id: task.id, title: task.content, minutes };
+  current = { id: task.id, title: sanitizeDeviceText(task.content, 44), minutes };
   void writeState({ session, ...current, end: endMs });
 }
 
@@ -157,10 +234,6 @@ export function deviceStop() {
   session = "";
   current = null;
   paused = false;
-  // reconnect without the picker: if the original connect died (or the user
-  // cancelled the picker), a previously-granted port still lets the {} land;
-  // nothing granted → fail quietly and the device's heartbeat timeout takes
-  // the display back to idle on its own.
   void ensure(false).then(() => write({})); // {} = session over
 }
 
@@ -173,9 +246,9 @@ export function deviceConfig(screenOffMin: number) {
   })();
 }
 
-// Events arrive as "EVT <name>" serial lines into eventQueue; deviceEvents()
-// drains it (keeps the Timer's existing 5s poll shape — no App.tsx changes).
+// Timer events arrive as "EVT <name>" serial lines into timerEventQueue;
+// deviceEvents() drains it for TimerView backwards compatibility.
 export async function deviceEvents(): Promise<DeviceEvent[]> {
   if (!enabled || !session) return [];
-  return eventQueue.splice(0).filter((e) => !e.session || e.session === session);
+  return timerEventQueue.splice(0).filter((e) => !("session" in e) || !e.session || e.session === session);
 }

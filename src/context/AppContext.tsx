@@ -7,6 +7,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { useDeviceCockpit } from "../hooks/useDeviceCockpit";
 import { useJiraSync } from "../hooks/useJiraSync";
 import { useOpenCodeController, type AppView } from "../hooks/useOpenCodeController";
 import { useTaskTimers } from "../hooks/useTaskTimers";
@@ -285,6 +286,20 @@ function useAppValue() {
     [todoist.projects, todoist.projectId],
   );
 
+  const device = useDeviceCockpit({
+    enabled: todoist.prefs.deviceOn,
+    screenOffMin: todoist.prefs.screenOffMin,
+    hasActiveTimer: Boolean(activeTimer),
+    focusTasks,
+    bufferTasks,
+    focusCap: todoist.prefs.focusCap,
+    expandedId: todoist.expandedId,
+    setExpandedId: todoist.setExpandedId,
+    setView,
+    oc,
+    showToast,
+  });
+
   return {
     view,
     setView,
@@ -297,6 +312,7 @@ function useAppValue() {
     oc,
     timers,
     jira,
+    device,
     addTask,
     completeTask,
     completeWithLog,
